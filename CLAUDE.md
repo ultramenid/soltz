@@ -12,7 +12,8 @@ Swift packages in `Packages/`.
   would be the row's too, and close what it opened. A closed host stands for the session in it that has the keys:
   the pill is on its row (`mark`), and that session stays the selection though it is among no rows.
   A row has one tap gesture, and tells a second click by the event's count (`NSApp.currentEvent?.clickCount`): no
-  `onTapGesture(count: 2)` beside it. A host's second click opens a new tab on it, a session's names it.
+  `onTapGesture(count: 2)` beside it. A host's second click connects it if it has no tab (`Workspace.open`), a
+  session's names it.
 - **The sidebar hides** (`Workspace.sidebarHidden`, `setSidebar`): the button before the window's title, View › Hide
   Sidebar (⌘B), or two fingers swept to the left in the window's left half, over the sidebar or the panes beside
   it, and to the right there to bring it back (`sweep`, `Theme.sidebarSweep`; a scroll monitor beside the key

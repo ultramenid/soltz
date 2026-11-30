@@ -146,7 +146,7 @@ enum Snapshot {
         let logs = stands.first
         await stand("◐ Rebuild the app image", "~/app", "deploy@prod-web-01 $ docker ps\\napp-1   Up 3 days\\nredis   Up 41 days\\n", .right)
         if let logs { workspace.activatePane(of: logs.id) }
-        await stand("◐ Tune the upstream timeouts", "~", "deploy@prod-web-01 $ uptime\\n10:44 up 41 days, load average: 0.42\\n\\033[2mdimmed: cooked for 15s\\033[0m\\n\\033[90mgrey: searched for 1 pattern\\033[0m\\n\\033[38;5;238mgrey 238\\033[0m \\033[38;5;252mgrey 252\\033[0m\\n", .below)
+        await stand("◐ Tune the upstream timeouts", "~", "deploy@prod-web-01 $ uptime\\n10:44 up 41 days, load average: 0.42\\n\\033[2mRead nginx.conf, 2 files · 15s\\033[0m\\n\\033[90m# proxy_read_timeout 60s -> 90s\\033[0m\\n", .below)
         let first = workspace.layout.activeSplitTabId
         await stand("✳ Review the deploy script", "~", "deploy@prod-web-01 $ \\n", .tab)
         if let first { workspace.layout.renameSplitTab(first, "deploy") }

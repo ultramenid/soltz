@@ -5,7 +5,7 @@
 A native macOS SSH client: terminals and file transfer, nothing else. Free, no account. macOS 27 or later, Apple
 silicon.
 
-![Soltz in dark mode: the sidebar of hosts with one host's tabs under it, and three of its terminals side by side in a tab](docs/screenshot-dark.png)
+![Soltz in dark mode: the sidebar of hosts with one host's tabs under it, and three of its terminals side by side in a tab, two of them with an agent at work](docs/screenshot-dark.png)
 
 ![The same window in light mode](docs/screenshot-light.png)
 
@@ -29,17 +29,46 @@ outlives the connection, and the app:
   need the host saved, with the same user on it. The Mac you type on has the session at its own window's size.
 - **Closing a terminal ends its session** on the host, wherever else it is open. Quitting the app ends none.
 
-A host with neither tmux nor screen connects all the same; its sessions end with the connection. In the sidebar a
-tab is one row under its host, and a tab of several panes shows its icon as a stack. Double-click a row, or choose
-Rename from its menu, to give the session a name of your own; an empty name gives it back its shell's. To hide
-the sidebar, click the button beside the window's title, press ⌘B, or sweep two fingers to the left anywhere in the
-left half of the window; the same button, ⌘B, or a sweep to the right there brings it back.
+A host with neither tmux nor screen connects all the same; its sessions end with the connection.
+
+## The window
+
+A sidebar of hosts, the panes of the tab on screen, and under them one strip of tabs, every host's together.
+
+- **Sidebar.** Groups hold hosts, and a host holds its open tabs: one row a tab, and a tab of several panes shows
+  its icon as a stack. Click a host to show its tab and to open or close its folder; double-click one that has no
+  tab to connect. Double-click a session, or choose Rename from its menu, to give it a name of your own; an empty
+  name gives it back its shell's. To hide the sidebar, click the button beside the window's title, press ⌘B, or
+  sweep two fingers to the left in the left half of the window; the same button, ⌘B, or a sweep to the right
+  brings it back.
+- **Panes.** A tab holds one pane or several, of one host or of several. Drag a host or a session from the sidebar
+  onto a pane to open a new pane on that side of it, or onto the strip for a new tab. Drag a pane by its header to
+  put it beside another, to swap the two, or onto the strip to make it a tab of its own. Its header also maximizes
+  it, or floats it in a small card over the corner of the window. A new pane or tab opens in the folder of the one
+  it was opened from.
+- **Files.** "+" asks whether the new tab is the host's terminal or its files. A files pane is the host; this Mac's
+  side is Finder: drop files in to upload them, download, or open a file to edit it and save it back.
+
+| Keys | |
+| --- | --- |
+| ⌘T | New tab on the host shown |
+| ⇧⌘+ | New session: terminal or files |
+| ⇧⌘O | New host |
+| ⌘D, ⇧⌘D | Split right, split down |
+| ⇧⌘ and an arrow | New pane on that side |
+| ⇧⌘Return | Maximize the pane, or restore it |
+| ⌃Tab, ⌃⇧Tab | Next tab, previous tab |
+| ⌘W, ⇧⌘W | Close the pane, close the tab |
+| ⌘B | Hide or show the sidebar |
+| ⌘, | Settings |
 
 ## Agents
 
-Soltz notifies you when an agent in a pane finishes or asks for you (Claude Code, Antigravity and others, on this
-Mac or on a host), unless you are already at that pane. Click the notification to go to it. The Dock icon counts
-the panes waiting for you until you come to them.
+An agent running in a pane (Claude Code, Antigravity and others, on this Mac or on a host) shows as a mark on the
+pane, its tab and its sidebar row: at work, waiting, or asking for you.
+
+Soltz notifies you when one finishes or asks for you, unless you are already at that pane. Click the notification
+to go to it. The Dock icon counts the panes waiting for you until you come to them.
 
 ### Agents using your hosts
 

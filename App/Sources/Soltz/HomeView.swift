@@ -656,7 +656,7 @@ private struct HostRowView: View {
                 onSelect(row.id, !second)
             }
             // And, as a group's row does, it opens or closes its folder; the second click of two gives it back as
-            // it was, and opens a new tab on the host.
+            // it was, and connects a host that has no tab.
             if !sessions.isEmpty { onToggle() }
             if second { workspace.open(row.id) }
         }
