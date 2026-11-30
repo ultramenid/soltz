@@ -11,11 +11,11 @@ private func lines(family: String? = nil, size: Double = 13, lineHeight: Double 
 
 @Test func rendersFontSettingsAndTransparentBackground() {
     let l = lines(family: "SF Mono", size: 14, lineHeight: 1.2)
-    #expect(l == ["background-opacity = 0", "clipboard-write = ask", "font-family = SF Mono", "font-size = 14", "adjust-cell-height = 20%"])
+    #expect(l == ["background-opacity = 0", "clipboard-write = ask", "faint-opacity = 0.75", "font-family = SF Mono", "font-size = 14", "adjust-cell-height = 20%"])
 }
 
 @Test func defaultsLeaveFontToGhostty() {
-    #expect(lines() == ["background-opacity = 0", "clipboard-write = ask", "font-size = 13"])
+    #expect(lines() == ["background-opacity = 0", "clipboard-write = ask", "faint-opacity = 0.75", "font-size = 13"])
 }
 
 @Test func untrustedFontFamilyCannotInjectConfigLines() {

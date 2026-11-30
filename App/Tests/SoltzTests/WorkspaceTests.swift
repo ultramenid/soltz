@@ -45,6 +45,149 @@ import Testing
         #expect(!Updates.isNewer("0.1.9", than: "0.2.0"))
     }
 
+    @Test func aSessionIsCalledByTheNameItWasGivenUntilThatIsCleared() {
+        let workspace = Workspace()
+        let session = TerminalSession(title: "me@box", font: TerminalFont())
+        workspace.add(session)
+        workspace.rename(session.id, to: "  deploy  ")
+        session.title = "me@box: ~/app" // what its shell goes on setting
+        #expect(workspace.label(of: session) == "deploy" && workspace.saved.panes[session.id]?.name == "deploy")
+        workspace.rename(session.id, to: " ")
+        // Its shell's title again, which is called by the folder it ends in.
+        #expect(workspace.label(of: session) == "app" && workspace.saved.panes[session.id]?.name == nil)
+    }
+
+    @Test func anAgentIsAnsweredInBothErasOfItsProtocolAndReachesOnlyConnectedHosts() async throws {
+        let workspace = Workspace()
+        let ask = { (line: String) -> JSONValue? in
+            try await workspace.agentReply(to: Data(line.utf8)).map { try JSONDecoder().decode(JSONValue.self, from: $0) }
+        }
+        let hello = try await ask(#"{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-06-18"}}"#)
+        #expect(hello?["id"] == 1 && hello?["result"]?["protocolVersion"] == "2025-06-18")
+        #expect(try await ask(#"{"jsonrpc":"2.0","method":"notifications/initialized"}"#) == nil, "a notification is not answered")
+        let modern = #""_meta":{"io.modelcontextprotocol/protocolVersion":"2026-07-28"}"#
+        let found = try await ask(#"{"jsonrpc":"2.0","id":"d","method":"server/discover","params":{\#(modern)}}"#)
+        #expect(found?["result"]?["supportedVersions"] == ["2026-07-28"] && found?["result"]?["resultType"] == "complete")
+        let tools = try await ask(#"{"jsonrpc":"2.0","id":2,"method":"tools/list","params":{\#(modern)}}"#)
+        #expect(tools?["result"]?["tools"]?.array?.compactMap { $0["name"]?.string } == ["list_hosts", "run_command"])
+        let other = try await ask(#"{"jsonrpc":"2.0","id":3,"method":"tools/list","params":{"_meta":{"io.modelcontextprotocol/protocolVersion":"2030-01-01"}}}"#)
+        #expect(other?["error"]?["code"] == -32022)
+        #expect(try await ask(#"{"jsonrpc":"2.0","id":4,"method":"resources/list"}"#)?["error"]?["code"] == -32601)
+
+        // No host is connected: none is listed, and a command reaches none, whatever it is called.
+        let call = #"{"jsonrpc":"2.0","id":5,"method":"tools/call","params":{"name":"run_command","arguments":{"host":"prod","command":"id"}}}"#
+        let refused = try await ask(call)?["result"]
+        #expect(refused?["isError"] == true && refused?["content"]?.array?.first?["text"]?.string?.contains("not connected") == true)
+        let reply = await workspace.agentReply(to: Data(call.utf8))
+        #expect(reply?.contains(0x0A) == false, "one line: the newline after it ends the message")
+    }
+
+    @Test func aReopenedAgentComesBackToItsOwnConversationAndNothingOfAnIdIsTypedButAUUID() {
+        let id = "2D02638E-D2AF-4093-9A26-0C1ECA4D8DE9"
+        #expect(Front.resume("claude", conversation: id) == "claude --resume 2d02638e-d2af-4093-9a26-0c1eca4d8de9")
+        #expect(Front.resume("claude", conversation: nil) == "claude --continue")
+        #expect(Front.resume("claude", conversation: "x; rm -rf ~") == "claude --continue", "not an id: the latest")
+        #expect(Front.resume("claude", conversation: id + " --dangerously-skip-permissions") == "claude --continue")
+        #expect(Front.resume("codex", conversation: id) == "codex resume --last", "an agent without ids: its latest")
+        #expect(Front.resume("agy", conversation: id) == "agy --conversation 2d02638e-d2af-4093-9a26-0c1eca4d8de9")
+        // An agent started to ask no permission comes back so; one that has no such word in the table does not.
+        #expect(Front.resume("agy", conversation: id, unasked: true)
+            == "agy --conversation 2d02638e-d2af-4093-9a26-0c1eca4d8de9 --dangerously-skip-permissions")
+        #expect(Front.resume("agy", conversation: nil, unasked: true) == "agy --continue --dangerously-skip-permissions")
+        #expect(Front.resume("claude", conversation: nil, unasked: true) == "claude --continue")
+        #expect(Front.resume("vim", conversation: id) == nil && Front.resume("claude", conversation: id, among: [:]) == nil,
+                "no agent, or Reopen Agents off: nothing is typed")
+    }
+
+    @Test func aProcessIsAskedWhichFilesItHasOpenAsAntigravitysConversationIsItsLock() throws {
+        // This process stands in for the agent, holding a lock in a folder laid out as Antigravity's, under temp.
+        let presence = FileManager.default.temporaryDirectory.appending(path: "soltz-\(UUID().uuidString)/antigravity-cli/presence")
+        try FileManager.default.createDirectory(at: presence, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: presence.deletingLastPathComponent().deletingLastPathComponent()) }
+        let lock = presence.appending(path: "0e3e1c8c-69f2-4f4d-977e-667c004cb8a1.lock")
+        FileManager.default.createFile(atPath: lock.path(percentEncoded: false), contents: nil)
+        let held = try FileHandle(forReadingFrom: lock)
+        defer { try? held.close() }
+        #expect(Front.openFiles(of: getpid()).contains { $0.hasSuffix("/antigravity-cli/presence/0e3e1c8c-69f2-4f4d-977e-667c004cb8a1.lock") })
+        var front = try #require(Front(pid: getpid()))
+        front.argv = ["agy", "--continue"]
+        #expect(front.conversation == "0e3e1c8c-69f2-4f4d-977e-667c004cb8a1" && !front.unasked)
+        front.argv = ["agy", "--dangerously-skip-permissions"]
+        #expect(front.unasked)
+        front.argv = ["/bin/zsh"]
+        #expect(front.conversation == nil, "no agent, no conversation")
+    }
+
+    @Test func anAgentThatStopsOrCallsIsToldOfAndAShellsBellIsNot() async throws {
+        let workspace = Workspace()
+        workspace.noticeSettle = .milliseconds(1)
+        var told: [(id: String, notice: Workspace.Notice)] = []
+        workspace.notify = { told.append(($0, $1)) }
+        let session = TerminalSession(title: "zsh", font: TerminalFont())
+        workspace.add(session)
+
+        session.call(nil)
+        #expect(told.isEmpty, "a bell in a shell with no agent in it")
+        session.titled("⠋ Deploy the site")
+        session.titled("⠙ Deploy the site")
+        #expect(told.isEmpty, "at work")
+        session.titled("✳ Deploy the site")
+        try await Task.sleep(for: .milliseconds(100))
+        #expect(told.map(\.id) == [session.id] && told.last?.notice.title == "Deploy the site" && told.last?.notice.host == "")
+        session.call("Claude needs your permission to use Bash\n")
+        session.call(nil)
+        #expect(told.map(\.notice.body) == ["Finished, and waiting for you.", "Claude needs your permission to use Bash", "Asks for you."])
+
+        // What it asked is not followed, on the same pane's one notification, by word that it only stopped.
+        session.titled("⠋ Deploy the site")
+        session.call("Allow the push?")
+        session.titled("✳ Deploy the site")
+        try await Task.sleep(for: .milliseconds(100))
+        #expect(told.count == 4 && told.last?.notice.body == "Allow the push?")
+        told.removeLast()
+
+        // A spinner that stops and starts again within the wait is the work going on.
+        session.titled("⠋ Deploy the site")
+        session.titled("✳ Deploy the site")
+        session.titled("⠋ Deploy the site")
+        try await Task.sleep(for: .milliseconds(100))
+        #expect(told.count == 3)
+
+        // The pane told of is one on the Dock icon's count, until it is come to or, as here, closed.
+        #expect(workspace.noticed == [session.id])
+        workspace.close(session.id)
+        #expect(workspace.noticed.isEmpty)
+    }
+
+    @Test func twoFingersSweptSidewaysInTheWindowsLeftHalfHideTheSidebarAndBringItBack() {
+        let workspace = Workspace()
+        func sweep(_ began: Bool, x: CGFloat, y: CGFloat = 300, dx: CGFloat, dy: CGFloat = 0, natural: Bool = true) {
+            workspace.sweep(began: began, at: CGPoint(x: x, y: y), across: 1200, by: CGVector(dx: dx, dy: dy), natural: natural)
+        }
+        // To the left over the sidebar, with scrolling that follows the fingers: it goes once the sweep is long enough.
+        sweep(true, x: 100, dx: -30, dy: 2)
+        #expect(!workspace.sidebarHidden, "not far enough yet")
+        sweep(false, x: 100, dx: -40, dy: 2)
+        #expect(workspace.sidebarHidden)
+        sweep(false, x: 100, dx: 200)
+        #expect(workspace.sidebarHidden, "one sweep is one answer")
+        // Back from over the panes' left side, and the same fingers with scrolling the other way round.
+        sweep(true, x: 500, dx: -80, natural: false)
+        #expect(!workspace.sidebarHidden)
+        // Over the panes beside the sidebar it goes as well.
+        sweep(true, x: 500, dx: -80)
+        #expect(workspace.sidebarHidden)
+        // Not over the tabs, which scroll sideways themselves, nor in the window's right half, nor with a slant.
+        sweep(true, x: 100, y: 20, dx: 80)
+        sweep(true, x: 700, dx: 80)
+        sweep(true, x: 100, dx: 80, dy: 70)
+        #expect(workspace.sidebarHidden)
+        sweep(true, x: 100, dx: 80)
+        #expect(!workspace.sidebarHidden)
+        sweep(true, x: 100, y: 20, dx: -80)
+        #expect(workspace.sidebarHidden, "the sidebar reaches the window's foot: no tabs under it")
+    }
+
     @Test func tabsCycleAndKeepStripOrderWithPinnedFirst() {
         let workspace = Workspace()
         for id in ["a", "b", "c"] { workspace.place(id, .tab) }

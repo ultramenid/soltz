@@ -16,7 +16,7 @@ pub use crate::shell_integration::LiveSession;
 use crate::sftp::SftpManager;
 use crate::ssh::client::{self, HopRoute, JumpHostConnect};
 use crate::ssh::control_mode::TerminalColors;
-use crate::ssh::session::SessionManager;
+use crate::ssh::session::{Ran, SessionManager};
 use crate::storage::secrets::{SecretsStore, SECRETS_FILE};
 use crate::terminal_output::{OutputSink, SessionApp, TerminalOutputs};
 use crate::vault::VaultKeys;
@@ -261,14 +261,35 @@ struct Osc7 {
     last: Option<String>,
 }
 
+fn find_osc7(haystack: &[u8]) -> Option<usize> {
+    let mut i = 0;
+    while i + OSC7.len() <= haystack.len() {
+        let off = haystack[i..].iter().position(|&b| b == 0x1b)?;
+        let pos = i + off;
+        if haystack[pos..].starts_with(OSC7) {
+            return Some(pos);
+        }
+        i = pos + 1;
+    }
+    None
+}
+
 impl Osc7 {
     /// The new working directories `data` reports, in order.
     fn feed(&mut self, data: &[u8]) -> Vec<String> {
-        let mut buf = std::mem::take(&mut self.held);
-        buf.extend_from_slice(data);
+        // Zero-copy fast path: when no partial introducer/body was held across chunks,
+        // scan `data` in place instead of cloning up to 256 KiB per flush.
+        let owned: Vec<u8>;
+        let mut rest: &[u8] = if self.held.is_empty() {
+            data
+        } else {
+            let mut buf = std::mem::take(&mut self.held);
+            buf.extend_from_slice(data);
+            owned = buf;
+            &owned
+        };
         let mut found = Vec::new();
-        let mut rest = &buf[..];
-        while let Some(start) = rest.windows(OSC7.len()).position(|w| w == OSC7) {
+        while let Some(start) = find_osc7(rest) {
             let body = &rest[start + OSC7.len()..];
             let end = body.iter().enumerate().find_map(|(i, &b)| match b {
                 0x07 => Some((i, 1)),
@@ -294,7 +315,9 @@ impl Osc7 {
             .rev()
             .find(|&k| rest.ends_with(&OSC7[..k]))
             .unwrap_or(0);
-        self.held = rest[rest.len() - partial..].to_vec();
+        if partial > 0 {
+            self.held = rest[rest.len() - partial..].to_vec();
+        }
         found
     }
 }
@@ -377,12 +400,14 @@ impl Core {
         Ok(Self::build(known_hosts, Some(data)))
     }
 
-    /// Starts the user's login shell (`$SHELL`) in a PTY.
+    /// Starts the user's login shell (`$SHELL`) in a PTY, in `cwd` if that is a
+    /// directory still, else where a login shell starts.
     pub async fn open_local_shell(
         self: Arc<Self>,
         sink: Arc<dyn SessionSink>,
         cols: u16,
         rows: u16,
+        cwd: Option<String>,
     ) -> Result<Arc<Session>, CoreError> {
         let app = self.attach(sink, new_session_id(), false);
         on_runtime(async move {
@@ -390,7 +415,7 @@ impl Core {
             // Same defaults as the app's `local_connect`.
             let spawned = self
                 .local
-                .spawn(app.clone(), id.clone(), cols, rows, None, None, true)
+                .spawn(app.clone(), id.clone(), cols, rows, None, cwd, true)
                 .await;
             self.finish_open(app, spawned, Kind::Local)
         })
@@ -610,7 +635,7 @@ impl Session {
             let id = &self.app.session_id;
             match self.kind {
                 Kind::Local => self.core.local.send_data(id, data).await,
-                Kind::Ssh => self.core.ssh.send_data(id, &data).await,
+                Kind::Ssh => self.core.ssh.send_data(id, data).await,
             }
         })
         .await
@@ -666,13 +691,12 @@ impl Session {
         if matches!(self.kind, Kind::Local) {
             return Err(failed("Not an SSH session"));
         }
-        let _ = reconnecting;
         on_runtime(async move {
             let id = &self.app.session_id;
             // First, so the channel's own close as it goes down is not reported.
             self.core.outputs.remove(id);
             let ssh = &self.core.ssh;
-            ssh.disconnect(id, post_command, kill_persistent, attached)
+            ssh.disconnect(id, post_command, kill_persistent, attached, reconnecting)
                 .await
         })
         .await
@@ -697,6 +721,33 @@ impl Session {
         })
         .await
         .map_err(failed)
+    }
+
+    /// Runs `command` on this SSH session's host, over its connection and beside
+    /// its shell, and waits for it to end, `timeout_secs` at most: for an agent the
+    /// user let use the host. The command is the caller's own shell line, as typed.
+    pub async fn run(
+        self: Arc<Self>,
+        command: String,
+        timeout_secs: u32,
+    ) -> Result<Ran, CoreError> {
+        on_runtime(async move {
+            let limit = std::time::Duration::from_secs(timeout_secs.into());
+            self.core.ssh.run(&self.app.session_id, &command, limit).await
+        })
+        .await
+        .map_err(failed)
+    }
+
+    /// The process in front in a local shell's terminal, by its id on this
+    /// machine: what the shell runs now, else the shell. `None` for an SSH
+    /// session, whose programs are the host's. Call it from no async task of the core.
+    pub fn foreground(&self) -> Option<u32> {
+        match self.kind {
+            #[cfg(unix)]
+            Kind::Local => self.core.local.foreground(&self.app.session_id),
+            _ => None,
+        }
     }
 
     /// Upstream's `ssh_detect_distro`: `ubuntu`, `debian`, `proxmox`, `pbs`…, `linux`

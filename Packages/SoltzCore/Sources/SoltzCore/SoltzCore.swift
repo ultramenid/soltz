@@ -503,6 +503,22 @@ fileprivate struct FfiConverterUInt32: FfiConverterPrimitive {
 #if swift(>=5.8)
 @_documentation(visibility: private)
 #endif
+fileprivate struct FfiConverterInt32: FfiConverterPrimitive {
+    typealias FfiType = Int32
+    typealias SwiftType = Int32
+
+    public static func read(from buf: inout (data: Data, offset: Data.Index)) throws -> Int32 {
+        return try lift(readInt(&buf))
+    }
+
+    public static func write(_ value: Int32, into buf: inout [UInt8]) {
+        writeInt(&buf, lower(value))
+    }
+}
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
 fileprivate struct FfiConverterUInt64: FfiConverterPrimitive {
     typealias FfiType = UInt64
     typealias SwiftType = UInt64
@@ -751,9 +767,10 @@ public protocol CoreProtocol: AnyObject, Sendable {
     func connectSsh(sink: SessionSink, host: String, port: UInt16, username: String, password: String?, privateKey: String?, passphrase: String?, cols: UInt16, rows: UInt16) async throws  -> Session
     
     /**
-     * Starts the user's login shell (`$SHELL`) in a PTY.
+     * Starts the user's login shell (`$SHELL`) in a PTY, in `cwd` if that is a
+     * directory still, else where a login shell starts.
      */
-    func openLocalShell(sink: SessionSink, cols: UInt16, rows: UInt16) async throws  -> Session
+    func openLocalShell(sink: SessionSink, cols: UInt16, rows: UInt16, cwd: String?) async throws  -> Session
     
     /**
      * Answers the `ssh-host-key-conflict` event of the session being connected: `fingerprint` is the
@@ -1082,14 +1099,15 @@ open func connectSsh(sink: SessionSink, host: String, port: UInt16, username: St
 }
     
     /**
-     * Starts the user's login shell (`$SHELL`) in a PTY.
+     * Starts the user's login shell (`$SHELL`) in a PTY, in `cwd` if that is a
+     * directory still, else where a login shell starts.
      */
-open func openLocalShell(sink: SessionSink, cols: UInt16, rows: UInt16)async throws  -> Session  {
+open func openLocalShell(sink: SessionSink, cols: UInt16, rows: UInt16, cwd: String?)async throws  -> Session  {
     return
         try  await uniffiRustCallAsync(
             rustFutureFunc: {
                 uniffi_soltz_core_fn_method_core_open_local_shell(
-                        self.uniffiCloneHandle(),FfiConverterTypeSessionSink_lower(sink),FfiConverterUInt16.lower(cols),FfiConverterUInt16.lower(rows)
+                        self.uniffiCloneHandle(),FfiConverterTypeSessionSink_lower(sink),FfiConverterUInt16.lower(cols),FfiConverterUInt16.lower(rows),FfiConverterOptionString.lower(cwd)
                 )
             },
             pollFunc: ffi_soltz_core_rust_future_poll_u64,
@@ -1894,6 +1912,13 @@ public protocol SessionProtocol: AnyObject, Sendable {
     func endLiveSession(sessionId: String) async throws  -> Bool
     
     /**
+     * The process in front in a local shell's terminal, by its id on this
+     * machine: what the shell runs now, else the shell. `None` for an SSH
+     * session, whose programs are the host's. Call it from no async task of the core.
+     */
+    func foreground()  -> UInt32?
+    
+    /**
      * What [`Core::ssh_connect`] reconnects under.
      */
     func id()  -> String
@@ -1906,6 +1931,13 @@ public protocol SessionProtocol: AnyObject, Sendable {
     func liveSessions() async throws  -> [LiveSession]
     
     func resize(cols: UInt16, rows: UInt16) async throws 
+    
+    /**
+     * Runs `command` on this SSH session's host, over its connection and beside
+     * its shell, and waits for it to end, `timeout_secs` at most: for an agent the
+     * user let use the host. The command is the caller's own shell line, as typed.
+     */
+    func run(command: String, timeoutSecs: UInt32) async throws  -> Ran
     
     /**
      * Upstream's `ssh_get_system_info`, as JSON: `pretty_name`, `version_id`,
@@ -2058,6 +2090,20 @@ open func endLiveSession(sessionId: String)async throws  -> Bool  {
 }
     
     /**
+     * The process in front in a local shell's terminal, by its id on this
+     * machine: what the shell runs now, else the shell. `None` for an SSH
+     * session, whose programs are the host's. Call it from no async task of the core.
+     */
+open func foreground() -> UInt32?  {
+    return try!  FfiConverterOptionUInt32.lift(try! rustCall() {
+        uniffiCallStatus in
+    uniffi_soltz_core_fn_method_session_foreground(
+            self.uniffiCloneHandle(),uniffiCallStatus
+    )
+})
+}
+    
+    /**
      * What [`Core::ssh_connect`] reconnects under.
      */
 open func id() -> String  {
@@ -2102,6 +2148,27 @@ open func resize(cols: UInt16, rows: UInt16)async throws   {
             completeFunc: ffi_soltz_core_rust_future_complete_void,
             freeFunc: ffi_soltz_core_rust_future_free_void,
             liftFunc: { $0 },
+            errorHandler: FfiConverterTypeCoreError_lift
+        )
+}
+    
+    /**
+     * Runs `command` on this SSH session's host, over its connection and beside
+     * its shell, and waits for it to end, `timeout_secs` at most: for an agent the
+     * user let use the host. The command is the caller's own shell line, as typed.
+     */
+open func run(command: String, timeoutSecs: UInt32)async throws  -> Ran  {
+    return
+        try  await uniffiRustCallAsync(
+            rustFutureFunc: {
+                uniffi_soltz_core_fn_method_session_run(
+                        self.uniffiCloneHandle(),FfiConverterString.lower(command),FfiConverterUInt32.lower(timeoutSecs)
+                )
+            },
+            pollFunc: ffi_soltz_core_rust_future_poll_rust_buffer,
+            completeFunc: ffi_soltz_core_rust_future_complete_rust_buffer,
+            freeFunc: ffi_soltz_core_rust_future_free_rust_buffer,
+            liftFunc: FfiConverterTypeRan_lift,
             errorHandler: FfiConverterTypeCoreError_lift
         )
 }
@@ -2795,6 +2862,93 @@ public func FfiConverterTypeLiveSession_lift(_ buf: RustBuffer) throws -> LiveSe
 #endif
 public func FfiConverterTypeLiveSession_lower(_ value: LiveSession) -> RustBuffer {
     return FfiConverterTypeLiveSession.lower(value)
+}
+
+
+/**
+ * What a command run with [`SessionManager::run`] printed and how it ended.
+ */
+public struct Ran: Equatable, Hashable {
+    public var stdout: String
+    /**
+     * Its last 16 KB; empty when it timed out.
+     */
+    public var stderr: String
+    /**
+     * `None` when it ended without a status, or was still running at the limit.
+     */
+    public var code: Int32?
+    public var timedOut: Bool
+    /**
+     * Stdout was longer than what is kept.
+     */
+    public var truncated: Bool
+
+    // Default memberwise initializers are never public by default, so we
+    // declare one manually.
+    public init(stdout: String, 
+        /**
+         * Its last 16 KB; empty when it timed out.
+         */stderr: String, 
+        /**
+         * `None` when it ended without a status, or was still running at the limit.
+         */code: Int32?, timedOut: Bool, 
+        /**
+         * Stdout was longer than what is kept.
+         */truncated: Bool) {
+        self.stdout = stdout
+        self.stderr = stderr
+        self.code = code
+        self.timedOut = timedOut
+        self.truncated = truncated
+    }
+
+    
+
+    
+}
+
+#if compiler(>=6)
+extension Ran: Sendable {}
+#endif
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public struct FfiConverterTypeRan: FfiConverterRustBuffer {
+    public static func read(from buf: inout (data: Data, offset: Data.Index)) throws -> Ran {
+        return
+            try Ran(
+                stdout: FfiConverterString.read(from: &buf), 
+                stderr: FfiConverterString.read(from: &buf), 
+                code: FfiConverterOptionInt32.read(from: &buf), 
+                timedOut: FfiConverterBool.read(from: &buf), 
+                truncated: FfiConverterBool.read(from: &buf)
+        )
+    }
+
+    public static func write(_ value: Ran, into buf: inout [UInt8]) {
+        FfiConverterString.write(value.stdout, into: &buf)
+        FfiConverterString.write(value.stderr, into: &buf)
+        FfiConverterOptionInt32.write(value.code, into: &buf)
+        FfiConverterBool.write(value.timedOut, into: &buf)
+        FfiConverterBool.write(value.truncated, into: &buf)
+    }
+}
+
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public func FfiConverterTypeRan_lift(_ buf: RustBuffer) throws -> Ran {
+    return try FfiConverterTypeRan.lift(buf)
+}
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public func FfiConverterTypeRan_lower(_ value: Ran) -> RustBuffer {
+    return FfiConverterTypeRan.lower(value)
 }
 
 
@@ -3722,6 +3876,54 @@ public func FfiConverterTypeVaultStatus_lower(_ value: VaultStatus) -> RustBuffe
 #if swift(>=5.8)
 @_documentation(visibility: private)
 #endif
+fileprivate struct FfiConverterOptionUInt32: FfiConverterRustBuffer {
+    typealias SwiftType = UInt32?
+
+    public static func write(_ value: SwiftType, into buf: inout [UInt8]) {
+        guard let value = value else {
+            writeInt(&buf, Int8(0))
+            return
+        }
+        writeInt(&buf, Int8(1))
+        FfiConverterUInt32.write(value, into: &buf)
+    }
+
+    public static func read(from buf: inout (data: Data, offset: Data.Index)) throws -> SwiftType {
+        switch try readInt(&buf) as Int8 {
+        case 0: return nil
+        case 1: return try FfiConverterUInt32.read(from: &buf)
+        default: throw UniffiInternalError.unexpectedOptionalTag
+        }
+    }
+}
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+fileprivate struct FfiConverterOptionInt32: FfiConverterRustBuffer {
+    typealias SwiftType = Int32?
+
+    public static func write(_ value: SwiftType, into buf: inout [UInt8]) {
+        guard let value = value else {
+            writeInt(&buf, Int8(0))
+            return
+        }
+        writeInt(&buf, Int8(1))
+        FfiConverterInt32.write(value, into: &buf)
+    }
+
+    public static func read(from buf: inout (data: Data, offset: Data.Index)) throws -> SwiftType {
+        switch try readInt(&buf) as Int8 {
+        case 0: return nil
+        case 1: return try FfiConverterInt32.read(from: &buf)
+        default: throw UniffiInternalError.unexpectedOptionalTag
+        }
+    }
+}
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
 fileprivate struct FfiConverterOptionBool: FfiConverterRustBuffer {
     typealias SwiftType = Bool?
 
@@ -3886,7 +4088,7 @@ private let initializationResult: InitializationResult = {
     if (uniffi_soltz_core_checksum_method_core_connect_ssh() != 39279) {
         return InitializationResult.apiChecksumMismatch
     }
-    if (uniffi_soltz_core_checksum_method_core_open_local_shell() != 24541) {
+    if (uniffi_soltz_core_checksum_method_core_open_local_shell() != 35735) {
         return InitializationResult.apiChecksumMismatch
     }
     if (uniffi_soltz_core_checksum_method_core_resolve_host_key() != 7336) {
@@ -4012,6 +4214,9 @@ private let initializationResult: InitializationResult = {
     if (uniffi_soltz_core_checksum_method_session_end_live_session() != 326) {
         return InitializationResult.apiChecksumMismatch
     }
+    if (uniffi_soltz_core_checksum_method_session_foreground() != 28706) {
+        return InitializationResult.apiChecksumMismatch
+    }
     if (uniffi_soltz_core_checksum_method_session_id() != 16931) {
         return InitializationResult.apiChecksumMismatch
     }
@@ -4019,6 +4224,9 @@ private let initializationResult: InitializationResult = {
         return InitializationResult.apiChecksumMismatch
     }
     if (uniffi_soltz_core_checksum_method_session_resize() != 13647) {
+        return InitializationResult.apiChecksumMismatch
+    }
+    if (uniffi_soltz_core_checksum_method_session_run() != 35119) {
         return InitializationResult.apiChecksumMismatch
     }
     if (uniffi_soltz_core_checksum_method_session_system_info() != 5850) {

@@ -46,9 +46,15 @@ mod async_runtime {
     use tokio::runtime::{Builder, Runtime};
     use tokio::task::JoinHandle;
 
-    // 8 MiB stacks: the russh call chains run deep.
+    // 8 MiB stacks: the russh call chains run deep. Cap workers so an I/O-bound desktop client
+    // doesn't reserve 10-16 × 8 MiB stacks or spin work-stealing threads across every core.
     static RUNTIME: LazyLock<Runtime> = LazyLock::new(|| {
+        let workers = std::thread::available_parallelism()
+            .map_or(2, |n| n.get().clamp(2, 4));
         Builder::new_multi_thread()
+            .worker_threads(workers)
+            .max_blocking_threads(16)
+            .thread_keep_alive(std::time::Duration::from_secs(10))
             .enable_all()
             .thread_stack_size(8 * 1024 * 1024)
             .build()

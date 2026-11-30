@@ -1,5 +1,5 @@
 use crate::ssh::client::{ConnectedSession, SessionInput, SshClient};
-use crate::ssh::exec::{nest, run_in, stdout_within, wrap};
+use crate::ssh::exec::{drain_channel, nest, open_exec, run_in, stdout_within, wrap};
 use crate::ssh::live_cells::{Cell, LiveCells};
 use serde::Serialize;
 use std::collections::HashMap;
@@ -41,6 +41,22 @@ impl Machine {
     pub async fn stdout(&self, cmd: &str, limit: Duration) -> Result<String, String> {
         stdout_within(&self.handle, &self.wrap(cmd), limit).await
     }
+}
+
+/// The most of a command's stdout [`SessionManager::run`] hands back.
+const RUN_KEEP: usize = 256 * 1024;
+
+/// What a command run with [`SessionManager::run`] printed and how it ended.
+#[derive(uniffi::Record, Debug)]
+pub struct Ran {
+    pub stdout: String,
+    /// Its last 16 KB; empty when it timed out.
+    pub stderr: String,
+    /// `None` when it ended without a status, or was still running at the limit.
+    pub code: Option<i32>,
+    pub timed_out: bool,
+    /// Stdout was longer than what is kept.
+    pub truncated: bool,
 }
 
 pub struct SessionManager {
@@ -88,8 +104,8 @@ impl SessionManager {
             .map_err(|e| format!("Failed to {what}: {e}"))
     }
 
-    pub async fn send_data(&self, id: &str, data: &[u8]) -> Result<(), String> {
-        self.send_input(id, SessionInput::Data(data.to_vec()), "send data")
+    pub async fn send_data(&self, id: &str, data: Vec<u8>) -> Result<(), String> {
+        self.send_input(id, SessionInput::Data(data), "send data")
             .await
     }
 
@@ -157,6 +173,40 @@ impl SessionManager {
         let kill = crate::shell_integration::force_kill_command(live_id);
         let out = stdout_within(&handle, &kill, Duration::from_secs(5)).await?;
         Ok(out.contains("SOLTZ_KILLED"))
+    }
+
+    /// Runs `cmd` where `id`'s shell is and waits for it, `limit` at most: what an
+    /// agent asked for (`Session::run`). Stdout past [`RUN_KEEP`] is dropped, so
+    /// a command that never stops printing costs no memory.
+    pub async fn run(&self, id: &str, cmd: &str, limit: Duration) -> Result<Ran, String> {
+        let machine = self.get_machine(id).await?;
+        let mut channel = open_exec(&machine.handle, &machine.wrap(cmd)).await?;
+        let (mut stdout, mut truncated) = (Vec::new(), false);
+        let mut keep = |data: &[u8]| {
+            let room = RUN_KEEP - stdout.len();
+            truncated |= data.len() > room;
+            stdout.extend_from_slice(&data[..data.len().min(room)]);
+        };
+        let mut nowhere = tokio::io::sink();
+        let drained = timeout(
+            limit,
+            drain_channel(&mut channel, &mut nowhere, Some(&mut keep), None),
+        )
+        .await;
+        let (code, stderr, timed_out) = match drained {
+            Ok(ended) => {
+                let (code, stderr) = ended?;
+                (code, stderr, false)
+            }
+            Err(_) => (None, Vec::new(), true),
+        };
+        Ok(Ran {
+            stdout: String::from_utf8_lossy(&stdout).into_owned(),
+            stderr: String::from_utf8_lossy(&stderr).into_owned(),
+            code,
+            timed_out,
+            truncated,
+        })
     }
 
     pub async fn detect_distro(&self, id: &str) -> Result<String, String> {
@@ -236,8 +286,12 @@ impl SessionManager {
         post_command: Option<String>,
         kill_persistent: bool,
         attached: bool,
+        reconnecting: bool,
     ) -> Result<bool, String> {
         let session = self.sessions.lock().await.remove(id);
+        if !reconnecting {
+            self.handles.remove(id).await;
+        }
         let mut killed = false;
         if let Some(session) = session {
             if kill_persistent && session.persist {

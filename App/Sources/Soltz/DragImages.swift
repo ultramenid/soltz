@@ -45,7 +45,7 @@ enum DragImages {
             image = renderer.nsImage
         }
         guard let image else { return nil }
-        (last, note) = (image, "\(items.count) item(s) from \(type(of: view)), “\(title)”")
+        if staged { (last, note) = (image, "\(items.count) item(s) from \(type(of: view)), “\(title)”") }
         // The chip starts at the pointer and is centred on it.
         let at = view.convert(event.locationInWindow, from: nil)
         let frame = CGRect(x: at.x - 8, y: at.y - image.size.height / 2, width: image.size.width, height: image.size.height)

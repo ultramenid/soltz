@@ -7,7 +7,6 @@ use std::io::{Read, Write};
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
-use tokio::sync;
 
 pub struct LocalSession {
     pub input_tx: std::sync::mpsc::SyncSender<Vec<u8>>,
@@ -54,7 +53,7 @@ fn close_console_on_exit(child: &SharedChild, master: SharedMaster) {
 }
 
 pub struct LocalSessionManager {
-    sessions: Arc<sync::Mutex<HashMap<String, LocalSession>>>,
+    sessions: Arc<Mutex<HashMap<String, LocalSession>>>,
 }
 
 /// Boot the default WSL distro before attaching so an interactive session doesn't
@@ -71,7 +70,7 @@ async fn prewarm_wsl(wsl_path: &str) {
 impl LocalSessionManager {
     pub fn new() -> Self {
         Self {
-            sessions: Arc::new(sync::Mutex::new(HashMap::new())),
+            sessions: Arc::new(Mutex::new(HashMap::new())),
         }
     }
 
@@ -185,20 +184,46 @@ impl LocalSessionManager {
 
         let (input_tx, input_rx) = std::sync::mpsc::sync_channel::<Vec<u8>>(256);
 
+        let session = LocalSession {
+            input_tx,
+            master,
+            child: Arc::clone(&child),
+            tempfiles: integration.map(|i| i.tempfiles).unwrap_or_default(),
+        };
+        self.sessions
+            .lock()
+            .unwrap()
+            .insert(session_id.clone(), session);
+
         // The banner and first prompt arrive before the terminal has subscribed.
         app.terminal_outputs().gate(&session_id);
+        let cached_stream = app.terminal_outputs().get(&session_id);
         let app_r = app.clone();
-        let id_r = session_id.clone();
-        let child_r = Arc::clone(&child);
+        let id_r = session_id;
+        let child_r = child;
+        let sessions_r = Arc::clone(&self.sessions);
         std::thread::spawn(move || {
-            let mut buf = vec![0u8; 8192];
+            let mut buf = vec![0u8; 32 * 1024];
             loop {
                 match reader.read(&mut buf) {
                     Ok(0) | Err(_) => {
-                        emit_closed(&app_r, &id_r, exited_cleanly(&child_r, EXIT_REAP_WAIT));
+                        let clean = exited_cleanly(&child_r, EXIT_REAP_WAIT);
+                        // Drop the session entry and tempfiles on natural exit so the writer
+                        // thread terminates and nothing leaks if the caller doesn't call close().
+                        let removed = sessions_r.lock().unwrap().remove(&id_r);
+                        if let Some(s) = removed {
+                            shell_integration::cleanup(&s.tempfiles);
+                        }
+                        emit_closed(&app_r, &id_r, clean);
                         break;
                     }
-                    Ok(n) => emit_output(&app_r, &id_r, &buf[..n]),
+                    Ok(n) => {
+                        if let Some(ref stream) = cached_stream {
+                            stream.output(&buf[..n]);
+                        } else {
+                            emit_output(&app_r, &id_r, &buf[..n]);
+                        }
+                    }
                 }
             }
         });
@@ -212,28 +237,20 @@ impl LocalSessionManager {
             }
         });
 
-        let session = LocalSession {
-            input_tx,
-            master,
-            child,
-            tempfiles: integration.map(|i| i.tempfiles).unwrap_or_default(),
-        };
-        self.sessions.lock().await.insert(session_id, session);
         Ok(())
     }
 
     pub async fn send_data(&self, id: &str, data: Vec<u8>) -> Result<(), String> {
-        let sessions = self.sessions.lock().await;
-        let session = sessions.get(id).ok_or("Session not found")?;
-        session
-            .input_tx
-            .try_send(data)
-            .map_err(|e| format!("Send failed: {e}"))
+        let tx = {
+            let sessions = self.sessions.lock().unwrap();
+            sessions.get(id).ok_or("Session not found")?.input_tx.clone()
+        };
+        tx.try_send(data).map_err(|e| format!("Send failed: {e}"))
     }
 
     pub async fn resize(&self, id: &str, cols: u16, rows: u16) -> Result<(), String> {
         let master = {
-            let sessions = self.sessions.lock().await;
+            let sessions = self.sessions.lock().unwrap();
             let session = sessions.get(id).ok_or("Session not found")?;
             Arc::clone(&session.master)
         };
@@ -250,14 +267,38 @@ impl LocalSessionManager {
         .map_err(|e| e.to_string())
     }
 
+    /// The leader of the job in front in `id`'s terminal: an agent or an editor
+    /// the shell started, else the shell itself.
+    #[cfg(unix)]
+    pub fn foreground(&self, id: &str) -> Option<u32> {
+        let sessions = self.sessions.lock().unwrap();
+        let master = sessions.get(id)?.master.lock().unwrap();
+        u32::try_from(master.as_ref()?.process_group_leader()?).ok()
+    }
+
     pub async fn disconnect(&self, app: &impl SessionApp, id: &str) -> Result<(), String> {
         let removed = {
-            let mut sessions = self.sessions.lock().await;
+            let mut sessions = self.sessions.lock().unwrap();
             sessions.remove(id)
         };
         app.terminal_outputs().remove(id);
         if let Some(s) = removed {
-            let _ = s.child.lock().unwrap().kill();
+            #[cfg(unix)]
+            {
+                let mut child = s.child.lock().unwrap();
+                if let Some(pid) = child.process_id() {
+                    // Signal the whole PTY session group so background children holding the slave
+                    // PTY open don't keep the reader thread and SessionSink alive past disconnect.
+                    unsafe {
+                        libc::killpg(pid as libc::pid_t, libc::SIGHUP);
+                    }
+                }
+                let _ = child.kill();
+            }
+            #[cfg(not(unix))]
+            {
+                let _ = s.child.lock().unwrap().kill();
+            }
             shell_integration::cleanup(&s.tempfiles);
         }
         Ok(())

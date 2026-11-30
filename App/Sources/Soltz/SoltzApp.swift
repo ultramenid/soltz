@@ -209,6 +209,10 @@ struct SoltzCommands: Commands {
             }
             .disabled(!inWorkspace)
         }
+        CommandGroup(replacing: .sidebar) {
+            Button(workspace.sidebarHidden ? "Show Sidebar" : "Hide Sidebar") { workspace.setSidebar(hidden: !workspace.sidebarHidden) }
+                .keyboardShortcut(shortcuts.keyboardShortcut("sidebar"))
+        }
         CommandGroup(before: .windowArrangement) {
             Button("Show Previous Tab") { workspace.selectTab(offset: -1) }
                 .keyboardShortcut(shortcuts.keyboardShortcut("prev-tab"))

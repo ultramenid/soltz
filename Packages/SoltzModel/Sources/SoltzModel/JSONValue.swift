@@ -30,10 +30,10 @@ extension JSONValue: Codable {
     public init(from decoder: any Decoder) throws {
         let c = try decoder.singleValueContainer()
         if c.decodeNil() { self = .null }
+        else if let v = try? c.decode(String.self) { self = .string(v) }
         else if let v = try? c.decode(Bool.self) { self = .bool(v) }
         else if let v = try? c.decode(Int64.self) { self = .int(v) }
         else if let v = try? c.decode(Double.self) { self = .double(v) }
-        else if let v = try? c.decode(String.self) { self = .string(v) }
         else if let v = try? c.decode([JSONValue].self) { self = .array(v) }
         else { self = .object(try c.decode(JSONObject.self)) }
     }
@@ -48,6 +48,26 @@ extension JSONValue: Codable {
         case .string(let v): try c.encode(v)
         case .array(let v): try c.encode(v)
         case .object(let v): try c.encode(v)
+        }
+    }
+
+    /// Converts a Foundation `JSONSerialization` value into `JSONValue` without throwing per-type `DecodingError`s.
+    static func fromFoundation(_ raw: Any) -> JSONValue {
+        switch raw {
+        case is NSNull:
+            return .null
+        case let string as String:
+            return .string(string)
+        case let num as NSNumber:
+            if CFGetTypeID(num) == CFBooleanGetTypeID() { return .bool(num.boolValue) }
+            if CFNumberIsFloatType(num as CFNumber) { return .double(num.doubleValue) }
+            return .int(num.int64Value)
+        case let array as [Any]:
+            return .array(array.map(fromFoundation))
+        case let dict as [String: Any]:
+            return .object(dict.mapValues(fromFoundation))
+        default:
+            return .null
         }
     }
 }
@@ -68,5 +88,10 @@ extension JSONValue: ExpressibleByNilLiteral, ExpressibleByBooleanLiteral, Expre
 
 /// `value` as a JSON object, via the same encoder the app would use.
 func jsonObject(_ value: some Encodable) throws -> JSONObject {
-    try JSONDecoder().decode(JSONObject.self, from: JSONEncoder().encode(value))
+    let data = try JSONEncoder().encode(value)
+    let raw = try JSONSerialization.jsonObject(with: data, options: [])
+    guard case .object(let obj) = JSONValue.fromFoundation(raw) else {
+        return try JSONDecoder().decode(JSONObject.self, from: data)
+    }
+    return obj
 }

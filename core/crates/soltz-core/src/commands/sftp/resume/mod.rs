@@ -42,7 +42,10 @@ pub fn is_resume(tid: &str) -> bool {
 
 pub fn clear_resume(tid: &str) {
     RESUMING.lock().unwrap().remove(tid);
+    IN_PLACE.lock().unwrap().retain(|(t, _), _| t != tid);
 }
+
+const PROGRESS_INTERVAL: Duration = Duration::from_millis(80);
 
 // (transfer id, target) to the source fingerprint a cut in-place overwrite was writing, for a Retry.
 static IN_PLACE: LazyLock<StdMutex<HashMap<(String, String), String>>> =
@@ -57,6 +60,7 @@ pub(crate) struct CopyCtx<'a, E: TransferEvents> {
     pub link_wait: Duration,
     pub stall: Duration,
     listings: HashMap<String, Vec<Listed>>,
+    last_progress: Option<Instant>,
 }
 
 impl<'a, E: TransferEvents> CopyCtx<'a, E> {
@@ -75,15 +79,29 @@ impl<'a, E: TransferEvents> CopyCtx<'a, E> {
             link_wait: LINK_WAIT,
             stall: STALL,
             listings: HashMap::new(),
+            last_progress: None,
         }
     }
 
-    pub fn progress(&self) {
+    pub fn progress(&mut self) {
+        self.last_progress = Some(Instant::now());
         let progress = TransferProgress {
             transferred: self.transferred,
             total: self.total,
         };
         emit(self.events, "progress", self.transfer_id, progress);
+    }
+
+    /// Emits progress at most once per `PROGRESS_INTERVAL` (plus start and completion)
+    /// so fast transfers don't flood UniFFI/Swift with thousands of callbacks per second.
+    pub fn progress_throttled(&mut self) {
+        if self.transferred >= self.total
+            || self
+                .last_progress
+                .is_none_or(|t| t.elapsed() >= PROGRESS_INTERVAL)
+        {
+            self.progress();
+        }
     }
 
     async fn landed(&mut self, dst: &dyn Endpoint, path: &str, want: Stat) -> bool {
@@ -594,7 +612,7 @@ async fn attempt<E: TransferEvents>(
         return Err(cancelled());
     }
     if !in_place {
-        if let Some(mode) = dst.stat(dst_path).await?.and_then(|t| t.mode) {
+        if let Some(mode) = target.and_then(|t| t.mode) {
             if let Err(e) = dst.set_mode(&part_path, mode).await {
                 log::warn!("could not keep the mode of {dst_path}: {e}");
             }
@@ -626,10 +644,11 @@ async fn copy_bytes<E: TransferEvents>(
     let copied = async {
         pump(reader, writer, token, |n| {
             ctx.transferred += n as u64;
-            ctx.progress();
+            ctx.progress_throttled();
             seen.store(ctx.transferred, Ordering::Relaxed);
         })
         .await?;
+        ctx.progress();
         writer
             .shutdown()
             .await

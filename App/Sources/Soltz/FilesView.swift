@@ -22,6 +22,7 @@ extension Workspace {
 
     /// How the panes and the queue name a session's host: its saved name, else user@host.
     func fileLabel(_ session: TerminalSession) -> String {
+        if let hostID = session.hostID, let name = hostNames[hostID], !name.isEmpty { return name }
         if let name = connections.first(where: { $0.id == session.hostID })?.name, !name.isEmpty { return name }
         return "\(session.args?["username"]?.string ?? "")@\(session.args?["host"]?.string ?? "")"
     }
@@ -53,40 +54,45 @@ struct FilesPane: View {
 
     var body: some View {
         @Bindable var session = session
-        // (A session closed a moment ago is no longer the workspace's: its fading pane must not show This Mac's files.)
-        if session.ended || !session.isAttached || workspace.sessions[session.id] == nil {
-            // The card a pane is, empty: the pane's state (connecting, disconnected, ended) shows over it.
-            VStack(spacing: 0) {
-                HStack {
-                    title
-                    Spacer()
-                    buttons
+        let offline = session.ended || !session.isAttached || workspace.sessions[session.id] == nil
+        Group {
+            // (A session closed a moment ago is no longer the workspace's: its fading pane must not show This Mac's files.)
+            if offline {
+                // The card a pane is, empty: the pane's state (connecting, disconnected, ended) shows over it.
+                VStack(spacing: 0) {
+                    HStack {
+                        title
+                        Spacer()
+                        buttons
+                    }
+                    .padding(.leading, 14).padding(.trailing, 10).padding(.top, 10)
+                    Color.clear
                 }
-                .padding(.leading, 14).padding(.trailing, 10).padding(.top, 10)
-                Color.clear
-            }
-            .glassEffect(.regular, in: .rect(cornerRadius: Theme.paneRadius, style: .continuous))
-            .transition(.opacity)
-        } else {
-            let host = workspace.fileProvider(for: session.id), queue = workspace.transfers
-            FilePaneView(provider: host, path: $session.filesPath, reloadID: reload, source: AnyView(title),
-                         accessory: AnyView(buttons.padding(.trailing, -6)), // as far from the card's edge as a terminal's
-                         transferTitle: { $0 == 1 ? "Download" : "Download \($0) Items" },
-                         onTransfer: { queue.enqueue($0, from: host, to: workspace.localFiles, into: Workspace.downloads) },
-                         onEdit: { items, app in
-                             for item in items { queue.edit(item, on: host) { FilePaneView.open($0, with: app) } }
-                         },
-                         onReceive: { items, source, folder in
-                             queue.enqueue(items, from: source, to: host, into: folder) { reload += 1 }
-                         })
+                .glassEffect(.regular, in: .rect(cornerRadius: Theme.paneRadius, style: .continuous))
                 .transition(.opacity)
+            } else {
+                let host = workspace.fileProvider(for: session.id), queue = workspace.transfers
+                FilePaneView(provider: host, path: $session.filesPath, reloadID: reload, source: AnyView(title),
+                             accessory: AnyView(buttons.padding(.trailing, -6)), // as far from the card's edge as a terminal's
+                             transferTitle: { $0 == 1 ? "Download" : "Download \($0) Items" },
+                             onTransfer: { queue.enqueue($0, from: host, to: workspace.localFiles, into: Workspace.downloads) },
+                             onEdit: { items, app in
+                                 for item in items { queue.edit(item, on: host) { FilePaneView.open($0, with: app) } }
+                             },
+                             onReceive: { items, source, folder in
+                                 queue.enqueue(items, from: source, to: host, into: folder) { reload += 1 }
+                             })
+                    .transition(.opacity)
+            }
         }
+        .animation(Theme.motion, value: offline)
     }
 
     private var title: some View {
-        Label(workspace.fileLabel(session), systemImage: TerminalSession.filesSymbol).font(Theme.chromeStrong).lineLimit(1)
-            .help("\(workspace.fileLabel(session)) · SFTP")
+        let label = workspace.fileLabel(session)
+        return Label(label, systemImage: TerminalSession.filesSymbol).font(Theme.chromeStrong).lineLimit(1)
+            .help("\(label) · SFTP")
             // The pane's handle, as a terminal's header is.
-            .draggable(Dragged(kind: .pane, id: session.id)) { DragChip(title: workspace.fileLabel(session), systemImage: TerminalSession.filesSymbol) }
+            .draggable(Dragged(kind: .pane, id: session.id)) { DragChip(title: label, systemImage: TerminalSession.filesSymbol) }
     }
 }

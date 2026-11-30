@@ -268,14 +268,19 @@ async fn listing(sftp: &SftpSession, path: &str) -> Result<Vec<RemoteFile>, Sftp
             permissions: meta.permissions,
         }
     });
-    let mut files = join_all(entries.map(|mut f| async move {
-        if f.is_symlink {
-            f.is_dir = sftp
-                .metadata(f.path.as_str())
-                .await
-                .is_ok_and(|m| m.is_dir());
+    let sem = Arc::new(tokio::sync::Semaphore::new(16));
+    let mut files = join_all(entries.map(|mut f| {
+        let sem = Arc::clone(&sem);
+        async move {
+            if f.is_symlink {
+                let _permit = sem.acquire_owned().await;
+                f.is_dir = sftp
+                    .metadata(f.path.as_str())
+                    .await
+                    .is_ok_and(|m| m.is_dir());
+            }
+            f
         }
-        f
     }))
     .await;
     sort_listing(&mut files);

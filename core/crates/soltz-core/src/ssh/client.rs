@@ -1262,12 +1262,27 @@ pub async fn connect(
         crate::ssh::control_mode::ControlSession::raw()
     };
     let osc7_seen = control.osc7_flag();
+    let poll_app = app.clone();
+
+    let io = crate::ssh::channel_io::spawn_channel_io_split(
+        app,
+        &session_id,
+        read_half,
+        write_half,
+        control,
+        wrapped.then(|| {
+            (
+                Arc::clone(&handle),
+                crate::shell_integration::tmux_session_key(&session_id),
+            )
+        }),
+    );
 
     // Multiplexers keep the shell's OSC 7 for themselves (control mode passes it
     // through once the shell emits one), so poll the pane's cwd until then.
     if persist {
         let poll_handle = Arc::clone(&handle);
-        let poll_app = app.clone();
+        let poll_closed = io.closed.clone();
         let key = crate::shell_integration::tmux_session_key(&session_id);
         spawn_exec(
             Arc::clone(&handle),
@@ -1285,16 +1300,25 @@ pub async fn connect(
         let cwd_cmd = crate::shell_integration::cwd_probe_command(&key);
         let cwd_event = format!("ssh-cwd-{}", session_id);
         tokio::spawn(async move {
-            let mut interval = tokio::time::interval(std::time::Duration::from_secs(2));
             let mut last: Option<String> = None;
             let mut failures = 0u32;
+            let mut unchanged = 0u32;
+            let mut empty_probes = 0u32;
             loop {
-                interval.tick().await;
-                if osc7_seen.load(std::sync::atomic::Ordering::Relaxed) {
+                // Adaptive cadence: responsive right after connect or change (2 s), then
+                // backs off (5 s → 15 s) while idle so background sessions stay light.
+                let delay = match unchanged {
+                    0..=2 => std::time::Duration::from_secs(2),
+                    3..=6 => std::time::Duration::from_secs(5),
+                    _ => std::time::Duration::from_secs(15),
+                };
+                tokio::select! {
+                    _ = poll_closed.cancelled() => break,
+                    _ = tokio::time::sleep(delay) => {}
+                }
+                if osc7_seen.load(std::sync::atomic::Ordering::Relaxed) || poll_closed.is_cancelled() {
                     break;
                 }
-                // The session handle is explicitly disconnected on teardown, so
-                // a run of failed channel opens means it's gone — stop polling.
                 let channel = match poll_handle.channel_open_session().await {
                     Ok(c) => c,
                     Err(_) => {
@@ -1309,32 +1333,30 @@ pub async fn connect(
                 let Some((out, _)) =
                     exec_collect(channel, &cwd_cmd, std::time::Duration::from_secs(3)).await
                 else {
+                    unchanged = unchanged.saturating_add(1);
                     continue;
                 };
                 let path = String::from_utf8_lossy(&out).trim().to_string();
-                if crate::shell_integration::is_live_probe_cwd(&path)
-                    && Some(&path) != last.as_ref()
-                {
-                    poll_app.emit(&cwd_event, path.clone());
-                    last = Some(path);
+                if crate::shell_integration::is_live_probe_cwd(&path) {
+                    empty_probes = 0;
+                    if Some(&path) != last.as_ref() {
+                        poll_app.emit(&cwd_event, path.clone());
+                        last = Some(path);
+                        unchanged = 0;
+                    } else {
+                        unchanged = unchanged.saturating_add(1);
+                    }
+                } else {
+                    empty_probes += 1;
+                    unchanged = unchanged.saturating_add(1);
+                    // Plain shells without tmux/screen produce no mux cwd: stop probing once confirmed.
+                    if last.is_none() && empty_probes >= 3 {
+                        break;
+                    }
                 }
             }
         });
     }
-
-    let io = crate::ssh::channel_io::spawn_channel_io_split(
-        app,
-        &session_id,
-        read_half,
-        write_half,
-        control,
-        wrapped.then(|| {
-            (
-                Arc::clone(&handle),
-                crate::shell_integration::tmux_session_key(&session_id),
-            )
-        }),
-    );
     if !startup.is_empty() {
         let _ = io
             .input_tx

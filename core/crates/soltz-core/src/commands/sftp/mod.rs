@@ -37,9 +37,16 @@ pub struct RemoteFile {
 
 pub(crate) fn sort_listing(files: &mut [RemoteFile]) {
     files.sort_by(|a, b| {
-        b.is_dir
-            .cmp(&a.is_dir)
-            .then(a.name.to_lowercase().cmp(&b.name.to_lowercase()))
+        b.is_dir.cmp(&a.is_dir).then_with(|| {
+            if a.name.is_ascii() && b.name.is_ascii() {
+                a.name
+                    .bytes()
+                    .map(|c| c.to_ascii_lowercase())
+                    .cmp(b.name.bytes().map(|c| c.to_ascii_lowercase()))
+            } else {
+                a.name.to_lowercase().cmp(&b.name.to_lowercase())
+            }
+        })
     });
 }
 

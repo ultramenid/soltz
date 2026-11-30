@@ -45,7 +45,7 @@ func message(_ call: () async throws -> some Any) async -> String? {
     // command's own output is a line of its own (the Rust test covers the login shell).
     setenv("SHELL", "/bin/sh", 1)
     let sink = Recorder()
-    let shell = try await Core().openLocalShell(sink: sink, cols: 80, rows: 24)
+    let shell = try await Core().openLocalShell(sink: sink, cols: 80, rows: 24, cwd: nil)
 
     try await shell.write(data: Data("echo soltz-ok\n".utf8))
     try await waitFor("soltz-ok") { sink.lines.contains("soltz-ok") }

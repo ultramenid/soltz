@@ -86,6 +86,7 @@ enum E2E {
             finish()
         }
         await terminal(workspace, server, primary, host, check)
+        await agents(workspace, host, check)
         await backAndForth(workspace, primary, host, check)
         await files(workspace, server, primary, check)
         await reconnect(workspace, server, primary, check)
@@ -226,6 +227,38 @@ enum E2E {
         check("closing the duplicate pane: the original is full width again and stty size follows",
               widened && sizeBack == full.map { "\($0.rows) \($0.cols)" } && workspace.sessions[duplicate.id] == nil,
               "remote \(sizeBack ?? "nothing")")
+    }
+
+    // MARK: - Agents
+
+    /// What an agent does: `nc -U` on the socket Settings opens, a tool call in as a line, the answer out as one.
+    private static func agents(_ workspace: Workspace, _ host: Connection, _ check: Check) async {
+        workspace.serveAgents(true)
+        guard let socket = workspace.agentSocket?.path(percentEncoded: false),
+              await wait(until: { (try? FileManager.default.attributesOfItem(atPath: socket))?[.posixPermissions] as? Int == 0o600 }) else {
+            return check("letting agents in opens a socket in the data folder, this user's only", false, workspace.failure?.message ?? "")
+        }
+        let arguments: JSONValue = ["host": .string(workspace.name(of: host.id)), "command": #"printf 'AGENT:%s\n' "$((6*7))"; echo oops >&2; exit 3"#]
+        let call: JSONObject = ["jsonrpc": "2.0", "id": 7, "method": "tools/call", "params": ["name": "run_command", "arguments": arguments]]
+        let line = (try? JSONEncoder().encode(call)) ?? Data()
+        let answer = await Task.detached {
+            let nc = Process(), into = Pipe(), out = Pipe()
+            nc.executableURL = URL(filePath: "/usr/bin/nc")
+            nc.arguments = ["-U", socket]
+            (nc.standardInput, nc.standardOutput) = (into, out)
+            guard (try? nc.run()) != nil else { return "nc did not start" }
+            into.fileHandleForWriting.write(line + Data([0x0A]))
+            var read = Data() // the agent keeps its end open: the answer is the line, not the end of the stream
+            while !read.contains(0x0A), case let more = out.fileHandleForReading.availableData, !more.isEmpty { read += more }
+            nc.terminate()
+            return String(decoding: read, as: UTF8.self)
+        }.value
+        let result = (try? JSONDecoder().decode(JSONValue.self, from: Data(answer.utf8)))?["result"]
+        let text = result?["content"]?.array?.first?["text"]?.string ?? ""
+        check("an agent's command runs on a connected host over that socket (MCP's lines through nc -U): its output, stderr and exit status come back",
+              text == "AGENT:42\n\n[stderr]\noops\n\n[exit 3]" && result?["isError"] == true, answer)
+        workspace.serveAgents(false)
+        check("agents turned away again, the socket is gone", !FileManager.default.fileExists(atPath: socket), "")
     }
 
     // MARK: - Away and back

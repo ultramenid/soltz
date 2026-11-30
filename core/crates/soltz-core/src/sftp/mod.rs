@@ -23,7 +23,7 @@ use russh::client::Handle;
 use serde::Serialize;
 use std::collections::HashMap;
 use std::future::Future;
-use std::sync::Arc;
+use std::sync::{Arc, Weak};
 use tokio::io::AsyncReadExt;
 use tokio::sync::Mutex;
 use tokio::time::Duration;
@@ -87,8 +87,8 @@ struct Transfers {
 pub struct SftpManager {
     sessions: Arc<Mutex<HashMap<String, SftpEntry>>>,
     transfers: Arc<std::sync::Mutex<Transfers>>,
-    /// Per-(sftp_id, path) write serialization locks.
-    write_locks: Arc<Mutex<HashMap<String, Arc<Mutex<()>>>>>,
+    /// Per-(sftp_id, path) write serialization locks (weak so finished writes don't leak entries).
+    write_locks: Arc<Mutex<HashMap<String, Weak<Mutex<()>>>>>,
 }
 
 /// Swap `value` into the slot's cell, unless the slot borrows it (`owned` false):
@@ -240,6 +240,11 @@ impl SftpManager {
 
     pub async fn close(&self, id: &str) {
         let entry = self.sessions.lock().await.remove(id);
+        let prefix = format!("{id}\u{0}");
+        self.write_locks
+            .lock()
+            .await
+            .retain(|k, v| !k.starts_with(&prefix) && v.strong_count() > 0);
         if let Some(e) = entry {
             e.cancel.cancel();
             e.backend.close().await;
@@ -286,9 +291,12 @@ impl SftpManager {
     pub async fn path_lock(&self, sftp_id: &str, path: &str) -> Arc<Mutex<()>> {
         let key = format!("{sftp_id}\u{0}{path}");
         let mut map = self.write_locks.lock().await;
-        map.entry(key)
-            .or_insert_with(|| Arc::new(Mutex::new(())))
-            .clone()
+        if let Some(existing) = map.get(&key).and_then(Weak::upgrade) {
+            return existing;
+        }
+        let lock = Arc::new(Mutex::new(()));
+        map.insert(key, Arc::downgrade(&lock));
+        lock
     }
 
     /// Run a shell command on the remote host associated with an SFTP session
@@ -390,7 +398,7 @@ mod tests {
     use crate::port_forward::test_ssh::{serve_one, TestClient};
     use russh::server::{Auth, ChannelOpenHandle, Msg as ServerMsg, Session};
     use russh::{Channel, ChannelId};
-    use std::sync::Arc;
+    use std::sync::{Arc, Weak};
     use tokio_util::sync::CancellationToken;
 
     #[tokio::test]

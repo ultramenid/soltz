@@ -20,7 +20,9 @@ outlives the connection, and the app:
 
 - **A dropped connection** reconnects by itself, to the same shell.
 - **Quit and open Soltz again**, and every tab and pane is back where it was: a terminal attached to the session it
-  was, a files pane on its folder.
+  was, a files pane on its folder. A shell on this Mac that had an agent in it (Claude Code, Codex, Gemini and
+  others) starts that agent again where it left off; Claude Code and Antigravity come back to the very conversation
+  each pane had.
 - **From another Mac.** A session running on a host that is not open on this Mac is listed under the host, dimmed,
   while you are connected to that host: one another Mac has open, or one left running. Click it to open it here,
   scrollback and all. The host itself is asked what it has; nothing is synced and there is no account. Both Macs
@@ -28,7 +30,29 @@ outlives the connection, and the app:
 - **Closing a terminal ends its session** on the host, wherever else it is open. Quitting the app ends none.
 
 A host with neither tmux nor screen connects all the same; its sessions end with the connection. In the sidebar a
-tab is one row under its host, and a tab of several panes shows its icon as a stack.
+tab is one row under its host, and a tab of several panes shows its icon as a stack. Double-click a row, or choose
+Rename from its menu, to give the session a name of your own; an empty name gives it back its shell's. To hide
+the sidebar, click the button beside the window's title, press ⌘B, or sweep two fingers to the left anywhere in the
+left half of the window; the same button, ⌘B, or a sweep to the right there brings it back.
+
+## Agents
+
+Soltz notifies you when an agent in a pane finishes or asks for you (Claude Code, Antigravity and others, on this
+Mac or on a host), unless you are already at that pane. Click the notification to go to it. The Dock icon counts
+the panes waiting for you until you come to them.
+
+### Agents using your hosts
+
+An agent on your Mac (Claude Code, or anything that speaks the Model Context Protocol) can run commands on the hosts
+you have open. It is off until you turn on **Settings › Agents › Use Connected Hosts**. Then give the agent the
+command the button under it copies, as a stdio MCP server:
+
+```sh
+claude mcp add soltz -- nc -U "$HOME/Library/Application Support/Soltz/mcp.sock"
+```
+
+It gets two tools: `list_hosts`, the hosts connected now, and `run_command`, a command on one of them over the
+connection Soltz already has, with its output and exit status. A host without a tab open is out of its reach.
 
 ## Install
 
@@ -86,6 +110,10 @@ How Soltz treats what you give it:
 - **Sessions.** The names of the sessions a host lists are checked before one goes into a command, as file names
   are. What a launch reopens is kept in `workspace.json` beside the hosts: which host, which session and which
   folder, and no login.
+- **Agents.** Off unless you turn it on. An agent reaches only hosts you are connected to, over a socket in Soltz's
+  folder that only your user can open: no network port, so nothing on a web page or another machine can reach it.
+  It cannot connect to a host, answer a host-key question or read a saved login. While it is on, any program
+  running as you can use it the same way.
 - **Updates.** The app only checks whether a newer release exists and links to its page on GitHub. It downloads and
   installs nothing.
 

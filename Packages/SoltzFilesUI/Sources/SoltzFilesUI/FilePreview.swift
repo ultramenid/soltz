@@ -10,7 +10,10 @@ enum FilePreview {
     /// Where the copies live, each as "<copies>/<UUID>/<name>".
     private static let copies = FileManager.default.temporaryDirectory.appending(path: "Soltz Previews")
     /// Once per launch, before any copy of this one: what an earlier run left behind (a crash, a quit mid-preview).
-    private static let swept: Void = { try? FileManager.default.removeItem(at: copies) }()
+    private static let swept: Void = {
+        let dir = copies
+        Task.detached(priority: .utility) { try? FileManager.default.removeItem(at: dir) }
+    }()
 
     /// A file URL on this Mac showing `entry`: the file itself when `provider.isLocal`, otherwise a copy
     /// downloaded to a temporary folder of its own. Throws for a folder, for a host's file above `maxBytes`,

@@ -36,7 +36,7 @@ enum FileSearch {
             }
             try Task.checkCancellation()
             let before = results.entries.count
-            for entry in FileRules.visible(listed, showHidden: showHidden, filter: "", sort: []) {
+            for entry in listed where showHidden || !entry.name.hasPrefix(".") {
                 guard visited < maxVisited else {
                     results.cutShort = "Stopped after \(maxVisited.formatted()) items. Search from a folder further in."
                     break walk
@@ -119,6 +119,9 @@ struct FileSearchSheet: View {
         .font(style.row)
         .padding(20)
         .frame(width: 520, height: 440)
+        .scrollContentBackground(.hidden)
+        .containerBackground(.clear, for: .window)
+        .presentationBackground(.clear)
         // A new text ends the walk of the one before, and closing the sheet ends the last.
         .task(id: query) { await search() }
         .onAppear { typing = true }
@@ -173,14 +176,19 @@ struct FileSearchSheet: View {
 
     private func search() async {
         let text = query.trimmingCharacters(in: .whitespacesAndNewlines)
-        results = FileSearch.Results()
         failure = nil
-        selection = nil
-        searching = !text.isEmpty
-        guard searching else { return }
+        guard !text.isEmpty else {
+            results = FileSearch.Results()
+            selection = nil
+            searching = false
+            return
+        }
+        searching = true
         do {
-            // A pause in the typing first, so a host is not asked once per letter.
+            // A pause in the typing first, so a host is not asked once per letter and prior matches don't flash away.
             try await Task.sleep(for: .milliseconds(300))
+            results = FileSearch.Results()
+            selection = nil
             show(try await FileSearch.run(text, under: root, on: provider, showHidden: showHidden) { show($0) })
             searching = false
         } catch {

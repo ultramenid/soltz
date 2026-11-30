@@ -6,6 +6,7 @@ import os
 import SoltzCore
 import SoltzFilesUI
 import SoltzModel
+import SoltzTerminal
 import SoltzWorkspace
 import SwiftUI
 import UniformTypeIdentifiers
@@ -67,6 +68,8 @@ final class Workspace {
     /// (`log show --predicate 'subsystem == "app.soltz"'`).
     static let drags = Logger(subsystem: "app.soltz", category: "drag")
     var newHost: NewHostForm?
+    /// The session whose sidebar row is a field while it is named (`rename`).
+    var renaming: String?
     /// The group being named in its card.
     var naming: GroupNaming?
     /// The saved host open in the full editor.
@@ -80,11 +83,23 @@ final class Workspace {
     /// A master-password vault waiting for its password; the unlock sheet shows meanwhile.
     var vaultLocked = false
     var font = TerminalFont() {
-        didSet { if font != oldValue { sessions.values.forEach { $0.setFont(font) } } }
+        didSet {
+            if font != oldValue {
+                SoltzTerminalModel.setSharedFont(
+                    family: font.family.isEmpty ? nil : font.family,
+                    size: font.size,
+                    lineHeight: font.lineHeight
+                )
+            }
+        }
     }
     private(set) var connections: [Connection] = []
+    /// O(1) lookup of saved host display names, refreshed on `reload()`.
+    @ObservationIgnored var hostNames: [String: String] = [:]
     /// What each host last said is live on it, by `liveKey` (`refreshLive`): every persistent session there.
     var live: [String: [LiveSession]] = [:]
+    @ObservationIgnored var liveRefreshInFlight: Set<String> = []
+    @ObservationIgnored var lastLiveRefresh: [String: ContinuousClock.Instant] = [:]
     private(set) var folders: [Folder] = []
     private(set) var identities: [Identity] = []
     private(set) var keys: [SshKey] = []
@@ -94,25 +109,57 @@ final class Workspace {
     /// SSH sessions' files by `TerminalSession.id`, opened when first shown and closed with their session.
     @ObservationIgnored var fileProviders: [String: SftpFileProvider] = [:]
     @ObservationIgnored private var keyMonitor: Any?
+    @ObservationIgnored private var scrollMonitor: Any?
+    /// The sidebar is off the window's edge and the panes have its place (`setSidebar`): from the View menu, or two
+    /// fingers swept sideways where it stands.
+    var sidebarHidden = false
+    /// How far the fingers have gone in the sweep under way; nil when it did not begin where the sidebar stands.
+    @ObservationIgnored private var swept: CGVector?
+    @ObservationIgnored var notificationObservers: [NSObjectProtocol] = []
     /// Whether the system has a usable network path; nil until it first says (Reconnect.swift).
     @ObservationIgnored var networkUp: Bool?
     @ObservationIgnored var pathMonitor: NWPathMonitor?
     @ObservationIgnored var lastWakeAll: ContinuousClock.Instant?
     /// Where the tabs are written down for the next launch; nil keeps none (tests).
     @ObservationIgnored private let savedURL: URL?
+    /// Last bytes written to `workspace.json`, so resign-active skips disk writes when nothing changed.
+    @ObservationIgnored private var lastSavedWorkspaceData: Data?
     /// The launch has reopened what was written down, so it may be written over.
     @ObservationIgnored private var reopened = false
+    /// Where a notice of an agent goes, by its session (Notices.swift): the system, in the app people run; nowhere
+    /// in a test run. And how long an agent has stopped before it is one.
+    @ObservationIgnored var notify: ((String, Notice) -> Void)?
+    @ObservationIgnored var noticeTaps: AnyObject?
+    @ObservationIgnored var noticeSettle = Duration.seconds(2)
+    /// The panes the user was told of and has not come to since: how many is the number on the Dock icon.
+    @ObservationIgnored var noticed: Set<String> = [] {
+        didSet { NSApp?.dockTile.badgeLabel = noticed.isEmpty ? nil : "\(noticed.count)" }
+    }
+    /// Where agents reach the connected hosts while Settings lets them (Agents.swift), and what listens there.
+    let agentSocket: URL?
+    @ObservationIgnored var agentListener: NWListener?
+    @ObservationIgnored var agentConnections: [ObjectIdentifier: NWConnection] = [:]
 
     /// A core keeping hosts, known hosts and the vault in `dataDir`, the vault's key in `keychain`.
     /// Without `dataDir` it runs sessions only and every storage call fails (tests).
     init(dataDir: URL? = nil, keychain: Keychain = .memory) {
         savedURL = dataDir?.appending(path: "workspace.json")
+        agentSocket = dataDir?.appending(path: "mcp.sock")
         do {
             core = try dataDir.map { try Core.withDataDir(dataDir: $0.path(percentEncoded: false), keychain: keychain) } ?? Core()
         } catch {
             core = Core()
             failure = Failure(title: "Couldn’t Open Soltz’s Data", message: describe(error))
         }
+    }
+
+    isolated deinit {
+        if let keyMonitor { NSEvent.removeMonitor(keyMonitor) }
+        if let scrollMonitor { NSEvent.removeMonitor(scrollMonitor) }
+        pathMonitor?.cancel()
+        for observer in notificationObservers { NotificationCenter.default.removeObserver(observer) }
+        agentListener?.cancel()
+        for connection in agentConnections.values { connection.cancel() }
     }
 
     static func key(_ tabId: String) -> String { "split:\(tabId)" }
@@ -266,11 +313,18 @@ final class Workspace {
 
     /// Strip order: pinned tabs first, then the user's order (`titlebarOrder`).
     var tabs: [SplitTab] {
-        let keys = layout.splitTabs.map { Self.key($0.id) }
-        let ordered = mergeTitlebarItems(layout.titlebarOrder, keys).compactMap { key in
-            layout.splitTabs.first { Self.key($0.id) == key }
+        var byKey: [String: SplitTab] = Dictionary(minimumCapacity: layout.splitTabs.count)
+        var keys: [String] = []
+        keys.reserveCapacity(layout.splitTabs.count)
+        for tab in layout.splitTabs {
+            let key = Self.key(tab.id)
+            byKey[key] = tab
+            keys.append(key)
         }
-        return ordered.filter(isPinned) + ordered.filter { !isPinned($0) }
+        let ordered = mergeTitlebarItems(layout.titlebarOrder, keys).compactMap { byKey[$0] }
+        guard !layout.pinnedKeys.isEmpty else { return ordered }
+        let pinned = Set(layout.pinnedKeys)
+        return ordered.filter { pinned.contains(Self.key($0.id)) } + ordered.filter { !pinned.contains(Self.key($0.id)) }
     }
 
     func isPinned(_ tab: SplitTab) -> Bool { layout.pinnedKeys.contains(Self.key(tab.id)) }
@@ -279,10 +333,25 @@ final class Workspace {
         tab.name ?? tab.root.findLeaf(tab.activePaneId).flatMap { sessions[$0.sessionId] }.map(label(of:)) ?? "Terminal"
     }
 
-    /// What a session is called in the sidebar and on its tab: a terminal's title, a files pane's folder.
+    /// What a session is called in the sidebar, on its tab and on its pane: the name it was given, else a terminal's
+    /// title, a files pane's folder. A shell's own title, `user@host:~/a/b`, is called by its folder: the rest is the
+    /// same on every tab, and what is cut off first is the folder.
     func label(of session: TerminalSession) -> String {
-        guard session.showsFiles else { return session.title }
+        if let name = session.name { return name }
+        guard session.showsFiles else { return session.titleFolder ?? session.title }
         return session.filesPath.isEmpty ? "Files" : session.filesPath.split(separator: "/").last.map(String.init) ?? "/"
+    }
+
+    /// The agent among these sessions' to show for them all: one asking before one at work, before one waiting.
+    func agent(in ids: [String]) -> TerminalSession.Agent? {
+        let agents = ids.compactMap { sessions[$0]?.agent }
+        return [.asking, .working].first(where: agents.contains) ?? agents.first
+    }
+
+    /// Names a session, on this Mac only; a blank name gives it back the one it had by itself.
+    func rename(_ sessionId: String, to name: String) {
+        let name = name.trimmingCharacters(in: .whitespacesAndNewlines)
+        sessions[sessionId]?.name = name.isEmpty ? nil : name
     }
 
     func hasEnded(_ tab: SplitTab) -> Bool {
@@ -346,19 +415,8 @@ final class Workspace {
     /// Takes the active pane out of its tab, which has others, and returns its session, still open.
     @discardableResult
     private func detachActivePane() -> String? {
-        guard let tabId = layout.activeSplitTabId, let root = layout.root, let pane = layout.activePaneId,
-              let detached = layout.detachPane(pane) else { return nil }
-        // LayoutStore turns a split left with one pane into a bare `session:` tab. Soltz keeps every
-        // session in a split tab, so the survivor gets a new one in the same strip slot, with the pin.
-        guard !layout.splitTabs.contains(where: { $0.id == tabId }),
-              let survivor = root.sessionIds.first(where: { $0 != detached }) else { return detached }
-        let bare = "session:\(survivor)"
-        let pinned = layout.pinnedKeys.contains(bare)
-        layout.openSessions([survivor])
-        guard let newId = layout.activeSplitTabId else { return detached }
-        layout.titlebarOrder = layout.titlebarOrder.map { $0 == bare ? Self.key(newId) : $0 }
-        layout.setPinned(Self.key(newId), pinned)
-        return detached
+        guard let pane = layout.activePaneId else { return nil }
+        return layout.detachPane(pane, keepSingleLeaf: true)
     }
 
     /// Closes the pane showing `sessionId`, floating or in whichever tab; the tab and the pane shown before stay shown.
@@ -428,16 +486,19 @@ final class Workspace {
 
     // MARK: - Sessions
 
-    func newLocalTerminal(_ placement: Placement = .tab) {
+    /// A shell on this Mac, in `folder` (the pane's it was opened from) or, without one, at home.
+    func newLocalTerminal(_ placement: Placement = .tab, in folder: String? = nil) {
         let session = TerminalSession(title: "Local", font: font)
         add(session, placement)
-        openLocal(session)
+        openLocal(session, in: folder)
     }
 
-    private func openLocal(_ session: TerminalSession) {
+    /// `command` is typed into the new shell: what brings an agent back (`reopen`).
+    private func openLocal(_ session: TerminalSession, in folder: String? = nil, typing command: String? = nil) {
         Task {
             do {
-                session.attach(try await core.openLocalShell(sink: session.sink, cols: 80, rows: 24))
+                session.attach(try await core.openLocalShell(sink: session.sink, cols: 80, rows: 24, cwd: folder))
+                if let command { session.send(Data("\(command)\n".utf8)) }
             } catch {
                 session.end()
                 failure = Failure(title: "Couldn’t Open a Terminal", message: describe(error))
@@ -458,6 +519,7 @@ final class Workspace {
         session.onClosed = { [weak self, weak session] cleanExit in
             if let self, let session { sessionClosed(session, cleanExit: cleanExit) }
         }
+        watchAgent(of: session)
         Task { [weak self] in
             for await data in session.input { self?.route(data, from: session.id) }
         }
@@ -470,20 +532,88 @@ final class Workspace {
     var saved: SavedWorkspace {
         SavedWorkspace(layout: layout.snapshotLayout, floating: floating,
                        panes: sessions.filter { $0.value.args == nil || $0.value.hostID != nil }.mapValues { session in
-                           .init(hostID: session.hostID, coreID: session.args?["persist"] == true ? session.coreID : nil,
-                                 title: session.title, files: session.showsFiles, path: session.filesPath)
+                           let front = session.front
+                           return .init(hostID: session.hostID, coreID: session.args?["persist"] == true ? session.coreID : nil,
+                                        title: session.title, name: session.name, files: session.showsFiles,
+                                        path: session.args == nil ? front?.folder ?? session.cwd ?? "" : session.filesPath,
+                                        program: front?.agent, conversation: front?.conversation,
+                                        unasked: front?.unasked == true ? true : nil)
                        })
     }
 
-    /// Written when the app is left and when it quits (`startNetworkWatch`), once the launch has reopened the last.
+    /// Written synchronously when the app quits (`startNetworkWatch`), once the launch has reopened the last.
     // shortcut: not on every change, so after a crash the tabs are those of when the app was last left; a session
     // missed that way is still listed as live under its host. Write on every change if that bites.
     func saveWorkspace() {
-        guard reopened, let savedURL, let data = try? JSONEncoder().encode(saved) else { return }
+        guard reopened, let savedURL, let data = try? JSONEncoder().encode(saved),
+              data != lastSavedWorkspaceData else { return }
+        lastSavedWorkspaceData = data
         try? data.write(to: savedURL, options: .atomic)
     }
 
+    /// Background workspace snapshot on app resign: keeps `Front(pid:)` syscalls, JSON encoding, and atomic disk
+    /// writes off the main thread so Cmd+Tab never stutters.
+    func saveWorkspaceAsync() {
+        guard reopened, let savedURL else { return }
+        let snapshotLayout = layout.snapshotLayout
+        let floatingSnapshot = floating
+        let previous = lastSavedWorkspaceData
+        struct Capture: Sendable {
+            let id: String
+            let hostID: String?
+            let coreID: String?
+            let title: String
+            let name: String?
+            let files: Bool
+            let isLocal: Bool
+            let cwd: String?
+            let filesPath: String
+            let coreSession: Session?
+        }
+        let captures: [Capture] = sessions.values.compactMap { session in
+            guard session.args == nil || session.hostID != nil else { return nil }
+            return Capture(
+                id: session.id,
+                hostID: session.hostID,
+                coreID: session.args?["persist"] == true ? session.coreID : nil,
+                title: session.title,
+                name: session.name,
+                files: session.showsFiles,
+                isLocal: session.args == nil,
+                cwd: session.cwd,
+                filesPath: session.filesPath,
+                coreSession: session.args == nil ? session.coreSession : nil
+            )
+        }
+        Task.detached(priority: .utility) { [weak self] in
+            var panes: [String: SavedWorkspace.Pane] = Dictionary(minimumCapacity: captures.count)
+            for item in captures {
+                let front = item.isLocal ? item.coreSession?.foreground().flatMap { Front(pid: pid_t($0)) } : nil
+                panes[item.id] = .init(
+                    hostID: item.hostID,
+                    coreID: item.coreID,
+                    title: item.title,
+                    name: item.name,
+                    files: item.files,
+                    path: item.isLocal ? front?.folder ?? item.cwd ?? "" : item.filesPath,
+                    program: front?.agent,
+                    conversation: front?.conversation,
+                    unasked: front?.unasked == true ? true : nil
+                )
+            }
+            let workspace = SavedWorkspace(layout: snapshotLayout, floating: floatingSnapshot, panes: panes)
+            guard let data = try? JSONEncoder().encode(workspace), data != previous else { return }
+            try? data.write(to: savedURL, options: .atomic)
+            await MainActor.run { [weak self] in self?.lastSavedWorkspaceData = data }
+        }
+    }
+
     /// Once, at launch, when the hosts are loaded and the vault is open: the tabs of last time (`reopen`).
+    /// What a reopened local shell is typed, by the agent that was in it; none while Settings' "Reopen Agents" is off.
+    static var resumes: [String: String] {
+        UserDefaults.standard.object(forKey: SettingsKey.resume) as? Bool ?? true ? Front.resumes : [:]
+    }
+
     func reopenWorkspace() {
         guard !reopened, !vaultLocked else { return }
         reopened = true
@@ -493,9 +623,11 @@ final class Workspace {
     }
 
     /// Every tab and pane where it was. A terminal on a saved host attaches to the session it was, still running on
-    /// the host (its tab goes if that has ended); a files pane connects to its folder again; a local shell is a new
-    /// one. A pane whose host or login is gone is left out.
-    func reopen(_ saved: SavedWorkspace) {
+    /// the host (its tab goes if that has ended), an agent in it still at work; a files pane connects to its folder
+    /// again; a local shell is a new one in the folder it was in, and one that had an agent in front is typed what
+    /// starts that agent where it left off (`Front.resume`: the conversation that pane had, else the agent's latest).
+    /// A pane whose host or login is gone is left out.
+    func reopen(_ saved: SavedWorkspace, resuming resumes: [String: String] = Workspace.resumes) {
         layout.hydrate(saved.layout)
         var connects: [(TerminalSession, JSONObject)] = []
         for id in layout.splitTabs.flatMap(\.root.sessionIds) + saved.floating {
@@ -504,9 +636,12 @@ final class Workspace {
                 continue
             }
             let session = TerminalSession(title: pane.title, font: font, id: id)
+            session.name = pane.name
             guard let hostID = pane.hostID else {
                 register(session)
-                openLocal(session)
+                openLocal(session, in: pane.path.isEmpty ? nil : pane.path, typing: pane.program.flatMap {
+                              Front.resume($0, conversation: pane.conversation, unasked: pane.unasked == true, among: resumes)
+                          })
                 continue
             }
             guard let host = connections.first(where: { $0.id == hostID }), let login = try? login(for: host),
@@ -564,6 +699,7 @@ final class Workspace {
     /// host's post-command and is disconnected, its tmux session killed; a connect in flight is cancelled.
     private func end(_ sessionId: String) {
         guard let session = sessions.removeValue(forKey: sessionId) else { return }
+        noticed.remove(sessionId)
         fileProviders.removeValue(forKey: sessionId)?.close() // upstream panelSftpStore `closeSession`
         session.answer(.abort, via: core) // a connect still asking about its host key gives up
         let live = session.isAttached && !session.ended && !session.showsFiles // a files pane ran no pre-command either
@@ -585,18 +721,30 @@ final class Workspace {
     /// Re-reads every list from the core: at launch, after unlocking and after each change.
     func reload() async {
         do {
-            connections = await withEnv(try await list(.connections))
-            folders = try await list(.folders)
-            identities = try await list(.identities)
-            keys = try await list(.sshKeys)
+            async let rawConnections: [Connection] = list(.connections)
+            async let loadedFolders: [Folder] = list(.folders)
+            async let loadedIdentities: [Identity] = list(.identities)
+            async let loadedKeys: [SshKey] = list(.sshKeys)
+            let filled = await withEnv(try await rawConnections)
+            let (f, i, k) = try await (loadedFolders, loadedIdentities, loadedKeys)
+            connections = filled
+            hostNames = Dictionary(uniqueKeysWithValues: filled.map { host in
+                (host.id, host.name.flatMap { $0.isEmpty ? nil : $0 } ?? host.host)
+            })
+            folders = f
+            identities = i
+            keys = k
         } catch {
             failure = Failure(title: "Couldn’t Load Saved Hosts", message: describe(error))
         }
     }
 
-    /// The live rows of `kind`.
+    /// The live rows of `kind`, decoded off the main actor.
     func list<Fields: LosslessFields>(_ kind: EntityKind) async throws -> [Lossless<Fields>] {
-        try JSONDecoder().decode([Lossless<Fields>].self, from: Data(try await core.entityList(kind: kind).utf8))
+        let json = try await core.entityList(kind: kind)
+        return try await Task.detached(priority: .userInitiated) {
+            try JSONDecoder().decode([Lossless<Fields>].self, from: Data(json.utf8))
+        }.value
     }
 
     // MARK: - Keys
@@ -608,6 +756,43 @@ final class Workspace {
         keyMonitor = NSEvent.addLocalMonitorForEvents(matching: .keyDown) { [weak self] event in
             MainActor.assumeIsolated { self?.handleKey(event) == true } ? nil : event
         }
+        // Only a trackpad's scroll has phases: a wheel's is never a sweep.
+        scrollMonitor = NSEvent.addLocalMonitorForEvents(matching: .scrollWheel) { [weak self] event in
+            MainActor.assumeIsolated {
+                guard event.window?.identifier?.rawValue == "main", event.phase == .began || event.phase == .changed else { return }
+                self?.sweep(began: event.phase == .began, at: event.locationInWindow, across: event.window?.frame.width ?? 0,
+                            by: CGVector(dx: event.scrollingDeltaX, dy: event.scrollingDeltaY), natural: event.isDirectionInvertedFromDevice)
+            }
+            return event
+        }
+    }
+
+    // MARK: - The sidebar, hidden
+
+    func setSidebar(hidden: Bool) {
+        guard hidden != sidebarHidden else { return }
+        withAnimation(Theme.motion) { sidebarHidden = hidden }
+        if hidden { focusActive() } // the keys are not left in a list out of sight
+    }
+
+    /// Two fingers swept sideways in the left half of a window `width` wide, over the sidebar or the panes beside it
+    /// (`point` from the window's bottom left): to the left it goes, to the right it is back. `natural` is the
+    /// user's scrolling following the fingers.
+    func sweep(began: Bool, at point: CGPoint, across width: CGFloat, by delta: CGVector, natural: Bool) {
+        if began {
+            let panes = sidebarHidden ? 0 : Theme.paneMargin + Theme.sidebarWidth // where the panes and the tabs begin
+            // The tabs scroll sideways themselves.
+            let onTabs = point.x > panes && point.y < Theme.bottomBar + Theme.paneGap
+            swept = point.x <= max(panes, width / 2) && !onTabs ? .zero : nil
+        }
+        guard var total = swept else { return }
+        total.dx += delta.dx
+        total.dy += delta.dy
+        swept = total
+        // Sideways and meant: a list scrolled with a slant is no sweep.
+        guard abs(total.dx) > Theme.sidebarSweep, abs(total.dx) > 2 * abs(total.dy) else { return }
+        swept = nil
+        setSidebar(hidden: (total.dx < 0) == natural)
     }
 
     func handleKey(_ event: NSEvent) -> Bool {
@@ -664,8 +849,18 @@ struct SavedWorkspace: Codable {
         /// A persistent terminal's session on the host (`ssh_connect`'s `sessionId`), to attach to again.
         var coreID: String?
         var title: String
+        /// What the user named it.
+        var name: String?
         var files = false
+        /// A files pane's folder; a local shell's directory.
         var path = ""
+        /// The agent that was in front in a local shell (`Front.agent`). Optional, as `name` is: a file of before it
+        /// has none.
+        var program: String?
+        /// The conversation that agent had open, by the agent's own id of it (`Front.conversation`).
+        var conversation: String?
+        /// That agent was started to ask no permission (`Front.unasked`), and is started so again.
+        var unasked: Bool?
     }
 
     var layout: SnapshotLayout

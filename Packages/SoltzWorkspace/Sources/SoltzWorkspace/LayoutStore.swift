@@ -14,6 +14,7 @@ public final class LayoutStore {
     /// Tab strip order of `session:<id>` / `split:<id>` keys.
     public var titlebarOrder: [String] = []
     public var pinnedKeys: [String] = []
+    @ObservationIgnored private var liveRootDirty = false
 
     public init() {}
 
@@ -26,11 +27,15 @@ public final class LayoutStore {
     // MARK: - Operations
 
     public func setPinned(_ key: String, _ pinned: Bool) {
-        pinnedKeys = pinnedKeys.filter { $0 != key } + (pinned ? [key] : [])
+        let next = pinnedKeys.filter { $0 != key } + (pinned ? [key] : [])
+        if next != pinnedKeys { pinnedKeys = next }
     }
 
     public func openSplitTab(_ sessionId: String? = nil) {
-        guard let sessionId, !sessionId.isEmpty else { splitTabActive = true; return }
+        guard let sessionId, !sessionId.isEmpty else {
+            if !splitTabActive { splitTabActive = true }
+            return
+        }
         if let existing = root?.findLeaf(session: sessionId) {
             focus(existing.id)
             return
@@ -42,10 +47,15 @@ public final class LayoutStore {
 
     /// Name a split tab. A blank name clears it, so the label derives again.
     public func renameSplitTab(_ tabId: String, _ name: String?) {
-        for i in splitTabs.indices where splitTabs[i].id == tabId { splitTabs[i].name = normalizeTabTitle(name) }
+        let normalized = normalizeTabTitle(name)
+        for i in splitTabs.indices where splitTabs[i].id == tabId {
+            if splitTabs[i].name != normalized { splitTabs[i].name = normalized }
+        }
     }
 
-    public func setSplitTabActive(_ active: Bool) { splitTabActive = active }
+    public func setSplitTabActive(_ active: Bool) {
+        if splitTabActive != active { splitTabActive = active }
+    }
 
     public func activateSplitTab(_ tabId: String) {
         guard let tab = splitTabs.first(where: { $0.id == tabId }) else { return }
@@ -54,10 +64,11 @@ public final class LayoutStore {
 
     public func closeSplitTab(_ tabId: String) {
         let key = "split:\(tabId)"
+        if activeSplitTabId == tabId { liveRootDirty = false }
         splitTabs.removeAll { $0.id == tabId }
         pinnedKeys.removeAll { $0 == key }
-        guard activeSplitTabId == tabId else { return }
         titlebarOrder.removeAll { $0 == key }
+        guard activeSplitTabId == tabId else { return }
         show(splitTabs.last)
     }
 
@@ -129,12 +140,14 @@ public final class LayoutStore {
     }
 
     /// Takes a pane out of the active split tab and returns its session id.
-    /// A tab left with one pane closes and hands its strip slot and pin to that pane's session.
+    /// By default a tab left with one pane closes and hands its strip slot and pin to that pane's session.
+    /// Pass `keepSingleLeaf: true` when single-pane tabs remain split tabs (preserving tab identity and strip order).
     @discardableResult
-    public func detachPane(_ paneId: String) -> String? {
+    public func detachPane(_ paneId: String, keepSingleLeaf: Bool = false) -> String? {
+        commitLiveRoot()
         guard let root, let removedLeaf = root.findLeaf(paneId) else { return nil }
         let rest = root.removingLeaf(paneId).root
-        guard let rest, !rest.isLeaf else {
+        guard let rest, keepSingleLeaf || !rest.isLeaf else {
             if let tabId = activeSplitTabId {
                 splitTabs.removeAll { $0.id == tabId }
                 handOverSplitKey("split:\(tabId)", to: rest.map { "session:\($0.firstLeaf.sessionId)" })
@@ -150,12 +163,13 @@ public final class LayoutStore {
             $0.maximizedPaneId = maximized
         }
         self.root = rest
-        activePaneId = nextActive
-        maximizedPaneId = maximized
+        if activePaneId != nextActive { activePaneId = nextActive }
+        if maximizedPaneId != maximized { maximizedPaneId = maximized }
         return removedLeaf.sessionId
     }
 
     public func removeSession(_ sessionId: String) {
+        commitLiveRoot()
         titlebarOrder.removeAll { $0 == "session:\(sessionId)" }
         pinnedKeys = withoutSessionKeys(pinnedKeys, [sessionId])
         let tabs = splitTabs.compactMap { tab -> SplitTab? in
@@ -170,11 +184,20 @@ public final class LayoutStore {
         show(tabs.first { $0.id == activeSplitTabId } ?? tabs.last)
     }
 
-    public func setRatio(_ splitNodeId: String, _ ratio: Double) {
+    /// Updates a divider ratio. Pass `live: true` during pointer drags so only the active `root` updates at display
+    /// rate without invalidating observers of `splitTabs`; commit with `live: false` when the drag ends.
+    public func setRatio(_ splitNodeId: String, _ ratio: Double, live: Bool = false) {
         guard let root else { return }
         let next = root.updatingRatio(splitNodeId, ratio)
-        updateActiveTab { $0.root = next }
-        self.root = next
+        guard next != root || (!live && liveRootDirty) else { return }
+        if live {
+            liveRootDirty = true
+            self.root = next
+        } else {
+            liveRootDirty = false
+            updateActiveTab { $0.root = next }
+            if self.root != next { self.root = next }
+        }
     }
 
     public func setActivePane(_ paneId: String) {
@@ -182,6 +205,7 @@ public final class LayoutStore {
     }
 
     public func setMaximized(_ paneId: String?) {
+        guard maximizedPaneId != paneId else { return }
         updateActiveTab { $0.maximizedPaneId = paneId }
         maximizedPaneId = paneId
     }
@@ -230,19 +254,28 @@ public final class LayoutStore {
 
     /// The layout part of a workspace snapshot.
     public var snapshotLayout: SnapshotLayout {
-        SnapshotLayout(splitTabs: splitTabs, activeSplitTabId: activeSplitTabId, splitTabActive: splitTabActive,
-                       titlebarOrder: titlebarOrder, pinnedKeys: pinnedKeys)
+        commitLiveRoot()
+        return SnapshotLayout(splitTabs: splitTabs, activeSplitTabId: activeSplitTabId, splitTabActive: splitTabActive,
+                              titlebarOrder: titlebarOrder, pinnedKeys: pinnedKeys)
     }
 
     // MARK: - Helpers
 
+    private func commitLiveRoot() {
+        guard liveRootDirty, let root else { return }
+        liveRootDirty = false
+        updateActiveTab { $0.root = root }
+    }
+
     /// fieldsFromTab: mirror `tab` (or nothing) into the flat active-tab fields.
     private func show(_ tab: SplitTab?) {
-        root = tab?.root
-        activePaneId = tab?.activePaneId
-        maximizedPaneId = tab?.maximizedPaneId
-        activeSplitTabId = tab?.id
-        splitTabActive = tab != nil
+        if activeSplitTabId != tab?.id { commitLiveRoot() }
+        if root != tab?.root { root = tab?.root }
+        if activePaneId != tab?.activePaneId { activePaneId = tab?.activePaneId }
+        if maximizedPaneId != tab?.maximizedPaneId { maximizedPaneId = tab?.maximizedPaneId }
+        if activeSplitTabId != tab?.id { activeSplitTabId = tab?.id }
+        let active = tab != nil
+        if splitTabActive != active { splitTabActive = active }
     }
 
     private func updateActiveTab(_ update: (inout SplitTab) -> Void) {
@@ -251,9 +284,10 @@ public final class LayoutStore {
     }
 
     private func focus(_ paneId: String) {
+        guard activePaneId != paneId || !splitTabActive else { return }
         updateActiveTab { $0.activePaneId = paneId }
-        activePaneId = paneId
-        splitTabActive = true
+        if activePaneId != paneId { activePaneId = paneId }
+        if !splitTabActive { splitTabActive = true }
     }
 
     private func newLeaf(_ sessionId: String) -> LeafNode { LeafNode(id: newPaneId(), sessionId: sessionId) }

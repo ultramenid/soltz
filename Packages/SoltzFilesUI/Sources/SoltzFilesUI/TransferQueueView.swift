@@ -13,7 +13,7 @@ public struct TransferQueueView: View {
     }
 
     public var body: some View {
-        if !queue.transfers.isEmpty {
+        if queue.hasTransfers {
             VStack(alignment: .leading, spacing: 8) {
                 HStack(spacing: 6) {
                     Text("Transfers").font(style.title)
@@ -26,7 +26,7 @@ public struct TransferQueueView: View {
                     }
                 }
                 ScrollView {
-                    VStack(spacing: 10) {
+                    LazyVStack(spacing: 10) {
                         ForEach(queue.transfers) { row in TransferRow(row: row, queue: queue).transition(.opacity) }
                     }
                 }
@@ -136,6 +136,9 @@ private struct ConflictSheet: View {
         }
         .padding(20)
         .frame(width: 440)
+        .scrollContentBackground(.hidden)
+        .containerBackground(.clear, for: .window)
+        .presentationBackground(.clear)
         .interactiveDismissDisabled()
     }
 }

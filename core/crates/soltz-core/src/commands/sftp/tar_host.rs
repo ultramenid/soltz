@@ -1,4 +1,4 @@
-use super::remote_shell::{answer, detect, RemoteShell, Unreachable};
+use super::remote_shell::{answer, detect, dialect, streams, RemoteShell, Unreachable};
 use super::resume::names::remote_hash;
 use super::stream::Progress;
 use crate::error::AppError;
@@ -60,10 +60,16 @@ struct Probed<H: Handler> {
     found: Result<Found, Instant>,
 }
 
+struct DialectProbed<H: Handler> {
+    on: Weak<Handle<H>>,
+    found: Result<Option<(RemoteShell, bool)>, Instant>,
+}
+
 pub struct TarProbe<H: Handler = SshClient> {
     pub(crate) handle: Cell<Arc<Handle<H>>>,
     inside: Option<String>,
     last: Mutex<Option<Probed<H>>>,
+    last_dialect: Mutex<Option<DialectProbed<H>>>,
 }
 
 impl<H: Handler> TarProbe<H> {
@@ -72,7 +78,29 @@ impl<H: Handler> TarProbe<H> {
             handle,
             inside,
             last: Mutex::new(None),
+            last_dialect: Mutex::new(None),
         }
+    }
+
+    async fn dialect_only(&self) -> Result<Option<(RemoteShell, bool)>, Unreachable> {
+        let ssh = read_cell(&self.handle);
+        let mut last = self.last_dialect.lock().await;
+        if let Some(p) = last
+            .as_ref()
+            .filter(|p| Weak::ptr_eq(&p.on, &Arc::downgrade(&ssh)))
+        {
+            match &p.found {
+                Ok(found) => return Ok(found.clone()),
+                Err(retry_at) if Instant::now() < *retry_at => return Err(Unreachable),
+                Err(_) => {}
+            }
+        }
+        let found = dialect(&ssh, self.inside.as_deref()).await;
+        *last = Some(DialectProbed {
+            on: Arc::downgrade(&ssh),
+            found: found.clone().map_err(|_| Instant::now() + RETRY_AFTER),
+        });
+        found
     }
 
     /// Answers are kept until the session reconnects; a probe that got no answer is retried after `RETRY_AFTER`.
@@ -89,7 +117,35 @@ impl<H: Handler> TarProbe<H> {
                 Err(_) => {}
             }
         }
-        let found = detect(&ssh, self.inside.as_deref()).await;
+        // Reuse a cached successful dialect probe, or probe freshly (never double-probing on failure).
+        let dialect_res = {
+            let mut d = self.last_dialect.lock().await;
+            let cached = d
+                .as_ref()
+                .filter(|p| Weak::ptr_eq(&p.on, &Arc::downgrade(&ssh)))
+                .and_then(|p| p.found.as_ref().ok().cloned());
+            match cached {
+                Some(ok) => Ok(ok),
+                None => {
+                    let probed = dialect(&ssh, self.inside.as_deref()).await;
+                    *d = Some(DialectProbed {
+                        on: Arc::downgrade(&ssh),
+                        found: probed.clone().map_err(|_| Instant::now() + RETRY_AFTER),
+                    });
+                    probed
+                }
+            }
+        };
+        let found = match dialect_res {
+            Ok(Some((shell, has_tar))) => match has_tar {
+                true => streams(&ssh, &shell, self.inside.as_deref())
+                    .await
+                    .map(|ok| Some((shell, ok))),
+                false => Ok(Some((shell, false))),
+            },
+            Ok(None) => Ok(None),
+            Err(Unreachable) => Err(Unreachable),
+        };
         *last = Some(Probed {
             on: Arc::downgrade(&ssh),
             found: found.clone().map_err(|_| Instant::now() + RETRY_AFTER),
@@ -98,7 +154,8 @@ impl<H: Handler> TarProbe<H> {
     }
 
     pub async fn shell(&self) -> Option<RemoteShell> {
-        self.found().await.ok()?.map(|(shell, _)| shell)
+        // Callers needing only the shell dialect (`is_posix`, `hash`) skip the tar stream probe.
+        self.dialect_only().await.ok()?.map(|(shell, _)| shell)
     }
 
     /// The host's shell answered as a POSIX one: `sh_c` scripts and their quoting are safe to send it.

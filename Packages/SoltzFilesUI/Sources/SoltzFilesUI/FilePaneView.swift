@@ -21,11 +21,16 @@ public struct FilePaneView: View {
 
     @ViewState private var paneID = UUID()
     @ViewState private var entries: [FileEntry] = []
+    @ViewState private var visibleEntries: [FileEntry] = []
     @ViewState private var home: String?
     @ViewState private var history = PathHistory()
+    @ViewState private var hasLoaded = false
     @ViewState private var loading = false
+    @ViewState private var showSpinner = false
+    @ViewState private var localReload = 0
     @ViewState private var loadError: String?
     @ViewState private var selectedIDs: Set<String> = []
+    @ViewState private var pendingSelection: Set<String>?
     @ViewState private var sortOrder = [FileComparator(.name)]
     @ViewState private var extraColumns: Set<FileColumn> = []
     @ViewState private var filter = ""
@@ -91,7 +96,7 @@ public struct FilePaneView: View {
     }
 
     public var body: some View {
-        let visible = visible
+        let visible = visibleEntries
         VStack(spacing: 0) {
             header
             content(visible)
@@ -107,10 +112,27 @@ public struct FilePaneView: View {
         }
         .animation(style.motion, value: dropTargeted)
         .animation(style.motion, value: loadError)
-        .task(id: "\(path)\n\(reloadID)") { await load() }
+        .task(id: "\(path)\n\(reloadID)\n\(localReload)") { await load() }
+        .task(id: loading || busy > 0) {
+            if loading || busy > 0 {
+                try? await Task.sleep(for: .milliseconds(150))
+                if !Task.isCancelled { showSpinner = true }
+            } else {
+                showSpinner = false
+            }
+        }
         .onChange(of: selectedIDs) { syncSelection() }
-        .onChange(of: filter) { pruneSelection() }
-        .onChange(of: showHidden) { pruneSelection() }
+        .onChange(of: filter) { recomputeVisible(); pruneSelection() }
+        .onChange(of: showHidden) { recomputeVisible(); pruneSelection() }
+        .onChange(of: sortOrder) { recomputeVisible() }
+        .onDisappear {
+            previewTask?.cancel()
+            previewTask = nil
+            if let url = previewURL {
+                FilePreview.discard(url)
+                previewURL = nil
+            }
+        }
         .sheet(isPresented: $searching) {
             FileSearchSheet(provider: provider, root: path, showHidden: showHidden, query: filter) { reveal($0) }
         }
@@ -198,7 +220,7 @@ public struct FilePaneView: View {
         .padding(.top, 10)
         .padding(.bottom, 4)
         // The path field, the spinner and the filter come and go with the app's one motion.
-        .animation(style.motion, value: [editingPath, loading || busy > 0, filtering || !filter.isEmpty])
+        .animation(style.motion, value: [editingPath, showSpinner, filtering || !filter.isEmpty])
     }
 
     /// Where the pane is, in a field like a search field: the three ways to move, then the path, which edits on a
@@ -224,7 +246,7 @@ public struct FilePaneView: View {
             } else {
                 breadcrumb.transition(.opacity)
             }
-            if loading || busy > 0 { ProgressView().controlSize(.small).padding(.leading, 6).transition(.opacity) }
+            if showSpinner { ProgressView().controlSize(.small).padding(.leading, 6).transition(.opacity) }
         }
         .field(style, leading: 4)
     }
@@ -262,7 +284,7 @@ public struct FilePaneView: View {
             Button(filtering || !filter.isEmpty ? "Clear Filter" : "Filter…") { toggleFilter() }
             Button("Search Subfolders…") { searching = true }.disabled(path.isEmpty)
             Divider()
-            Button("Refresh") { Task { await load() } }
+            Button("Refresh") { localReload += 1 }
             Button("Copy Path") { copy(path) }.disabled(path.isEmpty)
         } label: {
             Image(systemName: "ellipsis")
@@ -309,7 +331,7 @@ public struct FilePaneView: View {
             } description: {
                 Text(loadError)
             } actions: {
-                Button("Try Again") { Task { await load() } }
+                Button("Try Again") { localReload += 1 }
                 if Paths.parent(path) != nil { Button("Enclosing Folder") { goUp() } }
             }
             .transition(.opacity)
@@ -437,6 +459,7 @@ public struct FilePaneView: View {
             Image(nsImage: entry.icon).resizable().frame(width: 14, height: 14).accessibilityHidden(true)
             if renaming == entry.id {
                 TextField("Name", text: $renameText)
+                    .textFieldStyle(.plain)
                     .focused($renameFocused)
                     .onSubmit { commitRename(entry) }
                     .onExitCommand { renaming = nil }
@@ -459,7 +482,7 @@ public struct FilePaneView: View {
 
     @ViewBuilder
     private func emptyState(_ visible: [FileEntry]) -> some View {
-        if visible.isEmpty, !loading, !path.isEmpty {
+        if visible.isEmpty, hasLoaded, !loading, !path.isEmpty {
             // Hit testing passes through to the list, so its background menu still works.
             if !filter.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
                 ContentUnavailableView.search(text: filter).allowsHitTesting(false)
@@ -531,15 +554,15 @@ public struct FilePaneView: View {
 
     // MARK: Actions
 
-    private var visible: [FileEntry] {
-        FileRules.visible(entries, showHidden: showHidden, filter: filter, sort: sortOrder)
+    private func recomputeVisible() {
+        visibleEntries = FileRules.visible(entries, showHidden: showHidden, filter: filter, sort: sortOrder)
     }
 
     /// Only rows the user can see: the filter and the hidden-files toggle drop rows from the selection.
-    private var selectedEntries: [FileEntry] { visible.filter { selectedIDs.contains($0.id) } }
+    private var selectedEntries: [FileEntry] { visibleEntries.filter { selectedIDs.contains($0.id) } }
 
     private func pruneSelection() {
-        selectedIDs.formIntersection(visible.map(\.id))
+        selectedIDs.formIntersection(visibleEntries.map(\.id))
         syncSelection()
     }
 
@@ -559,10 +582,15 @@ public struct FilePaneView: View {
             // A slow listing of a folder the user already left must not replace the new one.
             guard folder == path, !Task.isCancelled else { return }
             entries = listed
+            recomputeVisible()
+            hasLoaded = true
             loadError = nil
             if let found = revealing {
                 selectedIDs = [found]
                 revealing = nil
+            } else if let pending = pendingSelection {
+                selectedIDs = pending
+                pendingSelection = nil
             }
             pruneSelection()
         } catch is CancellationError {
@@ -570,6 +598,8 @@ public struct FilePaneView: View {
         } catch {
             guard folder == path else { return }
             entries = []
+            visibleEntries = []
+            hasLoaded = true
             loadError = error.localizedDescription
         }
     }
@@ -648,7 +678,8 @@ public struct FilePaneView: View {
     /// "Edit With" for files with these names: this Mac's text editor first, then every app that opens plain text
     /// or one of the files' own types, by name.
     static func editors(for names: [String]) -> [URL] {
-        let types = [UTType.plainText] + names.compactMap { UTType(filenameExtension: ($0 as NSString).pathExtension) }
+        let extensions = Set(names.map { ($0 as NSString).pathExtension.lowercased() }.filter { !$0.isEmpty })
+        let types = [UTType.plainText] + extensions.compactMap { UTType(filenameExtension: $0) }
         let apps = types.flatMap { NSWorkspace.shared.urlsForApplications(toOpen: $0) }
             .sorted { $0.lastPathComponent.localizedStandardCompare($1.lastPathComponent) == .orderedAscending }
         var seen = Set<String>()
@@ -657,7 +688,8 @@ public struct FilePaneView: View {
     }
 
     private static func menuIcon(_ app: URL) -> NSImage {
-        let icon = NSWorkspace.shared.icon(forFile: app.path(percentEncoded: false))
+        let base = NSWorkspace.shared.icon(forFile: app.path(percentEncoded: false))
+        let icon = (base.copy() as? NSImage) ?? base
         icon.size = NSSize(width: 16, height: 16)
         return icon
     }
@@ -700,7 +732,7 @@ public struct FilePaneView: View {
             guard Paths.isPlainName(name) else { throw FileError("“\(name)” can’t be used as a name.") }
             let target = Paths.join(Paths.parent(entry.path) ?? "/", name)
             try await provider.rename(entry.path, to: target)
-            selectedIDs = [target]
+            pendingSelection = [target]
         }
     }
 
@@ -724,7 +756,7 @@ public struct FilePaneView: View {
             } else {
                 try await provider.mkdir(target)
             }
-            selectedIDs = [target]
+            pendingSelection = [target]
         }
     }
 
@@ -760,7 +792,7 @@ public struct FilePaneView: View {
                 try await provider.copy(item.path, to: Paths.join(folder, name))
                 made.insert(Paths.join(folder, name))
             }
-            if path == folder { selectedIDs = made }
+            if path == folder { pendingSelection = made }
         }
     }
 
@@ -769,7 +801,7 @@ public struct FilePaneView: View {
         let archive = Paths.join(folder, FileRules.freeName(items.count == 1 ? items[0].name : "Archive", ending: Archives.made, taken: taken))
         perform(items.count == 1 ? "Couldn’t Compress “\(items[0].name)”" : "Couldn’t Compress \(items.count) Items") {
             try await provider.compress(items.map(\.path), to: archive)
-            if path == folder { selectedIDs = [archive] }
+            if path == folder { pendingSelection = [archive] }
         }
     }
 
@@ -786,7 +818,7 @@ public struct FilePaneView: View {
                 if (try? await provider.list(folder))?.isEmpty == true { try? await provider.delete(folder) }
                 throw error
             }
-            if path == parent { selectedIDs = [folder] }
+            if path == parent { pendingSelection = [folder] }
         }
     }
 
@@ -818,7 +850,7 @@ public struct FilePaneView: View {
             } catch {
                 failure = Failure(title: title, message: error.localizedDescription)
             }
-            if reload { await load() }
+            if reload { localReload += 1 }
         }
     }
 
@@ -857,7 +889,7 @@ public struct FilePaneView: View {
         PaneDrag.clear()
         // Rows dropped back on the pane they came from stay where they are.
         for group in Dictionary(grouping: dragged.filter { $0.pane != paneID }, by: \.pane).values {
-            onReceive(group.map(\.entry), group[0].provider, path)
+            if let source = group[0].provider { onReceive(group.map(\.entry), source, path) }
         }
         let files = urls.compactMap { try? LocalFileProvider.entry(at: $0.path(percentEncoded: false)) }
             .filter { !(provider.isLocal && Paths.parent($0.path) == path) }
@@ -876,7 +908,7 @@ public enum PaneDrag {
     struct Item {
         var pane: UUID
         var entry: FileEntry
-        var provider: any FileProvider
+        weak var provider: (any FileProvider)?
     }
 
     // shortcut: a drag that never lands leaves its tokens until the next drop clears them; fine for a session.
@@ -913,11 +945,33 @@ extension View {
     }
 }
 
-extension FileEntry {
-    /// The system icon for the entry's type, by name: folders, symlinks, then the file extension.
-    @MainActor var icon: NSImage {
-        let type: UTType = isDir ? .folder : isSymlink ? .symbolicLink
-            : UTType(filenameExtension: (name as NSString).pathExtension) ?? .data
-        return NSWorkspace.shared.icon(for: type)
+@MainActor
+private enum FileIconCache {
+    private static var icons: [String: NSImage] = [:]
+
+    static func icon(for entry: FileEntry) -> NSImage {
+        let key: String
+        let type: UTType
+        if entry.isDir {
+            key = "dir"
+            type = .folder
+        } else if entry.isSymlink {
+            key = "link"
+            type = .symbolicLink
+        } else {
+            let ext = (entry.name as NSString).pathExtension.lowercased()
+            key = "ext:" + ext
+            if let cached = icons[key] { return cached }
+            type = ext.isEmpty ? .data : (UTType(filenameExtension: ext) ?? .data)
+        }
+        if let cached = icons[key] { return cached }
+        let image = NSWorkspace.shared.icon(for: type)
+        if icons.count < 256 { icons[key] = image }
+        return image
     }
+}
+
+extension FileEntry {
+    /// The system icon for the entry's type, cached by folder/symlink/extension.
+    @MainActor var icon: NSImage { FileIconCache.icon(for: self) }
 }

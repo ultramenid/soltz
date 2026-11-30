@@ -61,7 +61,7 @@ fn posix_has_tar(out: &str) -> Option<bool> {
 
 /// The shell commands run through where `inside` points, and whether tar is there:
 /// the dialect is known (for hashes, sizes) even where tar is not.
-async fn dialect<H: Handler>(
+pub(crate) async fn dialect<H: Handler>(
     handle: &Handle<H>,
     inside: Option<&str>,
 ) -> Result<Option<(RemoteShell, bool)>, Unreachable> {
@@ -84,7 +84,7 @@ async fn dialect<H: Handler>(
     Ok(None)
 }
 
-async fn streams<H: Handler>(
+pub(crate) async fn streams<H: Handler>(
     handle: &Handle<H>,
     shell: &RemoteShell,
     inside: Option<&str>,

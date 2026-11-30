@@ -1,17 +1,21 @@
 use russh::ChannelMsg;
+use std::sync::Arc;
 use tokio::io::AsyncWriteExt;
 use tokio::sync::mpsc;
+use tokio_util::sync::CancellationToken;
 use uuid::Uuid;
 
 use crate::ssh::client::{persistent_session_state, ConnectedSession, SessionInput, SshClient};
 use crate::ssh::control_mode::{Action, ControlSession};
 use crate::ssh::session::{Machine, SessionManager};
-use crate::terminal_output::{emit_closed, emit_output, SessionApp};
+use crate::terminal_output::{emit_closed, emit_output, OutputStream, SessionApp};
 
 /// Channels the frontend drives a session's channel with.
 pub struct ChannelIo {
     pub input_tx: mpsc::Sender<SessionInput>,
     pub shutdown_tx: mpsc::Sender<()>,
+    /// Cancelled as soon as the channel I/O loop terminates (disconnect or remote close).
+    pub closed: CancellationToken,
 }
 
 /// A finished command reports exit-status/exit-signal, possibly after EOF but always
@@ -71,9 +75,12 @@ pub fn spawn_channel_io_split(
     let (input_tx, mut input_rx) = mpsc::channel::<SessionInput>(256);
     let (shutdown_tx, mut shutdown_rx) = mpsc::channel::<()>(1);
     let (writes_tx, mut writes_rx) = mpsc::unbounded_channel::<Write>();
+    let closed = CancellationToken::new();
+    let closed_loop = closed.clone();
 
     let session_id = session_id.to_string();
     let mux_event = format!("ssh-mux-mode-{}", session_id);
+    let cached_stream = app.terminal_outputs().get(&session_id);
 
     // Writes wait on russh's session loop, which waits on this read loop while
     // output is paused, so the read loop must never await a write.
@@ -96,26 +103,63 @@ pub fn spawn_channel_io_split(
     tokio::spawn(async move {
         let mut watch = CloseWatch::default();
         let mut paused = false;
+        let mut stream = cached_stream;
+        let mut deferred_input: Option<SessionInput> = None;
         loop {
+            if let Some(next) = deferred_input.take() {
+                match next {
+                    SessionInput::Data(data) => {
+                        apply(session.on_input(data), &writes_tx, &app, &session_id, &mut stream, &mux_event);
+                    }
+                    SessionInput::Resize(cols, rows) => {
+                        apply(session.on_resize(cols, rows), &writes_tx, &app, &session_id, &mut stream, &mux_event);
+                    }
+                    SessionInput::Colors(colors) => {
+                        apply(session.on_colors(colors), &writes_tx, &app, &session_id, &mut stream, &mux_event);
+                    }
+                    SessionInput::PauseOutput(p) => paused = p,
+                }
+                continue;
+            }
             tokio::select! {
                 _ = shutdown_rx.recv() => break,
                 input = input_rx.recv() => {
                     let actions = match input {
                         None => break,
                         Some(SessionInput::Data(data)) => session.on_input(data),
-                        Some(SessionInput::Resize(cols, rows)) => session.on_resize(cols, rows),
+                        Some(SessionInput::Resize(mut cols, mut rows)) => {
+                            // Coalesce burst resizes queued during live divider drags to the newest size.
+                            while let Ok(queued) = input_rx.try_recv() {
+                                match queued {
+                                    SessionInput::Resize(c, r) => {
+                                        cols = c;
+                                        rows = r;
+                                    }
+                                    other => {
+                                        deferred_input = Some(other);
+                                        break;
+                                    }
+                                }
+                            }
+                            session.on_resize(cols, rows)
+                        }
                         Some(SessionInput::Colors(colors)) => session.on_colors(colors),
                         Some(SessionInput::PauseOutput(p)) => {
                             paused = p;
                             Vec::new()
                         }
                     };
-                    apply(actions, &writes_tx, &app, &session_id, &mux_event);
+                    apply(actions, &writes_tx, &app, &session_id, &mut stream, &mux_event);
                 }
                 msg = read_half.wait(), if !paused => {
                     match msg {
                         Some(ChannelMsg::Data { data }) | Some(ChannelMsg::ExtendedData { data, .. }) => {
-                            apply(session.on_output(&data), &writes_tx, &app, &session_id, &mux_event);
+                            if session.is_raw() {
+                                session.note_osc7_in(&data);
+                                emit_fast(&app, &session_id, &mut stream, &data);
+                            } else {
+                                apply(session.on_output(&data), &writes_tx, &app, &session_id, &mut stream, &mux_event);
+                            }
                         }
                         other => {
                             let Some(remote_exit) = watch.observe(other.as_ref()) else {
@@ -137,11 +181,29 @@ pub fn spawn_channel_io_split(
                 }
             }
         }
+        closed_loop.cancel();
     });
 
     ChannelIo {
         input_tx,
         shutdown_tx,
+        closed,
+    }
+}
+
+fn emit_fast(
+    app: &impl SessionApp,
+    session_id: &str,
+    stream: &mut Option<Arc<OutputStream>>,
+    data: &[u8],
+) {
+    if stream.is_none() {
+        *stream = app.terminal_outputs().get(session_id);
+    }
+    if let Some(s) = stream.as_ref() {
+        s.output(data);
+    } else {
+        emit_output(app, session_id, data);
     }
 }
 
@@ -156,11 +218,12 @@ fn apply(
     writes: &mpsc::UnboundedSender<Write>,
     app: &impl SessionApp,
     session_id: &str,
+    stream: &mut Option<Arc<OutputStream>>,
     mux_event: &str,
 ) {
     for action in actions {
         match action {
-            Action::Emit(data) => emit_output(app, session_id, &data),
+            Action::Emit(data) => emit_fast(app, session_id, stream, &data),
             Action::Send(data) => {
                 let _ = writes.send(Write::Data(data));
             }

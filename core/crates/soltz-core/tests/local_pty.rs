@@ -21,7 +21,7 @@ fn on_screen(sink: &Recorder, line: &str) -> bool {
 async fn a_local_shell_runs_what_is_written_and_reports_its_exit() {
     let sink = Arc::new(Recorder::default());
     let shell = Core::new()
-        .open_local_shell(sink.clone(), 80, 24)
+        .open_local_shell(sink.clone(), 80, 24, None)
         .await
         .unwrap();
 
@@ -36,5 +36,47 @@ async fn a_local_shell_runs_what_is_written_and_reports_its_exit() {
     shell.clone().write(b"exit\n".to_vec()).await.unwrap();
     wait_for("the close", || sink.closed().is_some()).await;
     assert_eq!(sink.closed(), Some(true), "`exit` is a clean exit");
+    shell.close().await.unwrap();
+}
+
+#[tokio::test]
+async fn a_local_shell_starts_in_the_directory_it_is_given() {
+    let dir = std::env::temp_dir().canonicalize().unwrap();
+    let dir = dir.to_str().unwrap();
+    let sink = Arc::new(Recorder::default());
+    let shell = Core::new()
+        .open_local_shell(sink.clone(), 80, 24, Some(dir.into()))
+        .await
+        .unwrap();
+
+    shell.clone().write(b"pwd -P\n".to_vec()).await.unwrap();
+    wait_for("its directory", || on_screen(&sink, dir)).await;
+    shell.close().await.unwrap();
+}
+
+#[tokio::test]
+async fn a_local_shell_names_the_process_in_front_in_its_terminal() {
+    let sink = Arc::new(Recorder::default());
+    let shell = Core::new()
+        .open_local_shell(sink.clone(), 80, 24, None)
+        .await
+        .unwrap();
+    // Asked off the runtime, as the app asks it.
+    let front = || {
+        let shell = shell.clone();
+        tokio::task::spawn_blocking(move || shell.foreground())
+    };
+    let idle = front().await.unwrap().expect("the shell itself");
+
+    shell.clone().write(b"sleep 30\n".to_vec()).await.unwrap();
+    let mut busy = idle;
+    for _ in 0..100 {
+        busy = front().await.unwrap().unwrap();
+        if busy != idle {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+    }
+    assert_ne!(busy, idle, "`sleep` is in front while it runs");
     shell.close().await.unwrap();
 }

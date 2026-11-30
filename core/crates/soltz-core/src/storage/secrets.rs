@@ -176,14 +176,23 @@ impl SecretsStore {
     }
 }
 
+/// Zero-clone borrowing view for serialization inside `save()`.
+#[derive(serde::Serialize)]
+struct SecretsDataRef<'a> {
+    secrets: &'a HashMap<String, String>,
+    clocks: &'a HashMap<String, String>,
+}
+
 fn save(inner: &StoreInner) -> Result<(), AppError> {
-    let data = SecretsData {
-        secrets: inner.secrets.clone(),
-        clocks: inner.clocks.clone(),
+    use zeroize::Zeroize;
+    let data = SecretsDataRef {
+        secrets: &inner.secrets,
+        clocks: &inner.clocks,
     };
-    let json = serde_json::to_vec(&data)?;
-    let encrypted = encrypt(&inner.enc_key, &json)?;
-    write_atomic(&inner.path, &encrypted)
+    let mut json = serde_json::to_vec(&data)?;
+    let encrypted = encrypt(&inner.enc_key, &json);
+    json.zeroize();
+    write_atomic(&inner.path, &encrypted?)
 }
 
 /// The directory and file name of `path`, the two parts every vault file operation
@@ -293,12 +302,13 @@ fn encrypt(key: &[u8; 32], plaintext: &[u8]) -> Result<Vec<u8>, AppError> {
 }
 
 fn decrypt(key: &[u8; 32], data: &[u8]) -> Result<SecretsData, AppError> {
+    use zeroize::Zeroize;
     if data.len() < NONCE_LEN {
         return Err("Secrets file too short".into());
     }
     let nonce = XNonce::from_slice(&data[..NONCE_LEN]);
     let cipher = XChaCha20Poly1305::new(Key::from_slice(key));
-    let plaintext = cipher
+    let mut plaintext = cipher
         .decrypt(nonce, &data[NONCE_LEN..])
         // Possibly readable with another key: the frontend must not discard it on this.
         .map_err(|_| {
@@ -307,19 +317,20 @@ fn decrypt(key: &[u8; 32], data: &[u8]) -> Result<SecretsData, AppError> {
                 "Decryption failed — wrong key or corrupted file",
             )
         })?;
-    parse_secrets(&plaintext)
+    let parsed = parse_secrets(&plaintext);
+    plaintext.zeroize();
+    parsed
 }
 
 /// Parse decrypted bytes as a [`SecretsData`] envelope, tolerating the legacy
 /// format (a bare `{key: value}` map written before per-secret clocks existed).
 fn parse_secrets(plaintext: &[u8]) -> Result<SecretsData, AppError> {
-    let value: serde_json::Value = serde_json::from_slice(plaintext)?;
-    // Envelope form: an object with a `secrets` object field.
-    if value.get("secrets").map(|s| s.is_object()).unwrap_or(false) {
-        return Ok(serde_json::from_value(value)?);
+    // Fast path: deserialize the envelope directly without an intermediate DOM.
+    if let Ok(data) = serde_json::from_slice::<SecretsData>(plaintext) {
+        return Ok(data);
     }
     // Legacy form: the whole object is the secrets map (clocks unknown → empty).
-    let secrets: HashMap<String, String> = serde_json::from_value(value)?;
+    let secrets: HashMap<String, String> = serde_json::from_slice(plaintext)?;
     Ok(SecretsData {
         secrets,
         clocks: HashMap::new(),

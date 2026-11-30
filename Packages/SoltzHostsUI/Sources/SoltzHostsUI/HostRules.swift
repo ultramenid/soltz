@@ -243,11 +243,18 @@ enum HostRules {
 
     static func newID() -> String { UUID().uuidString.lowercased() }
 
-    /// RFC 3339 with milliseconds, like JS `toISOString`.
-    static func timestamp(_ date: Date = .now) -> String {
+    private static let timestampLock = NSLock()
+    private nonisolated(unsafe) static let isoFormatter: ISO8601DateFormatter = {
         let f = ISO8601DateFormatter()
         f.formatOptions = [.withInternetDateTime, .withFractionalSeconds]
-        return f.string(from: date)
+        return f
+    }()
+
+    /// RFC 3339 with milliseconds, like JS `toISOString`.
+    static func timestamp(_ date: Date = .now) -> String {
+        timestampLock.lock()
+        defer { timestampLock.unlock() }
+        return isoFormatter.string(from: date)
     }
 }
 

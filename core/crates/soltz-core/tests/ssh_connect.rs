@@ -407,6 +407,28 @@ async fn a_cancelled_connect_ends_and_leaves_no_connection() {
 }
 
 #[tokio::test]
+async fn a_command_run_for_an_agent_comes_back_with_its_output_and_status() {
+    let target = serve(key(1)).await;
+    target.seen.lock().unwrap().run_execs = true;
+    let core = Core::new();
+    let sink = Arc::new(Recorder::default());
+    let session = connect(&core, &sink, args(target.port, json!({})))
+        .await
+        .unwrap();
+
+    let ran = session.clone().run("echo out; echo err >&2; exit 3".into(), 10);
+    let ran = ran.await.unwrap();
+    assert_eq!((ran.stdout.as_str(), ran.stderr.as_str()), ("out\n", "err\n"));
+    assert_eq!((ran.code, ran.timed_out, ran.truncated), (Some(3), false, false));
+
+    // More than is kept: the start of it, and the status all the same.
+    let ran = session.clone().run("head -c 300000 /dev/zero".into(), 10);
+    let ran = ran.await.unwrap();
+    assert_eq!((ran.stdout.len(), ran.truncated, ran.code), (256 * 1024, true, Some(0)));
+    session.close().await.unwrap();
+}
+
+#[tokio::test]
 async fn a_plain_session_reports_its_cwd_from_osc7() {
     let target = serve(key(1)).await;
     let core = Core::new();

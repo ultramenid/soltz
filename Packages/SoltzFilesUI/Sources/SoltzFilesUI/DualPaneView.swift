@@ -63,13 +63,13 @@ public struct DualPaneView: View {
                 }
                 .frame(minWidth: Self.minPane * 2 + style.gap, minHeight: 200)
                 TransferQueueView(queue: queue).transition(.move(edge: .bottom).combined(with: .opacity))
-                if queue.transfers.isEmpty {
+                if !queue.hasTransfers {
                     // Copying is by dragging; this line is where to learn it.
                     Text("Drag files from one side to the other to copy them")
                         .font(style.detail).foregroundStyle(.secondary).transition(.opacity)
                 }
             }
-            .animation(style.motion, value: queue.transfers.isEmpty)
+            .animation(style.motion, value: queue.hasTransfers)
         }
         .transferConflicts(queue)
     }

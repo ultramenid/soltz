@@ -174,6 +174,20 @@ struct GroupSheet: View {
     }
 }
 
+/// Pre-indexed sidebar session state for one host, computed in a single O(T) pass per `HomeView` update.
+private struct HostSidebarEntry {
+    let sessions: [TerminalSession]
+    let rows: [SessionRowItem]
+    let live: Bool?
+}
+
+private struct SessionRowItem: Identifiable {
+    /// Stable across split-pane closes: keyed by tab+host for tabbed rows, or session id for floating panes.
+    let id: String
+    let tab: SplitTab?
+    let sessions: [TerminalSession]
+}
+
 /// The sidebar: a tree in one glass card. Groups are folders of hosts, and each host holds its open sessions (terminals
 /// and files) as a folder holds files; both close and open from their chevron. A click shows a session, or the tab of
 /// a host that has some; Return, a double-click or the row's "+" opens a host. Arrows move through hosts and sessions.
@@ -183,7 +197,6 @@ struct HomeView: View {
     @ViewState private var selection: String?
     @ViewState private var query = ""
     @ViewState private var pendingDelete: Connection?
-    @ViewState private var hovered: String?
     @ViewState private var pendingGroupDelete: Folder?
     /// The closed groups' and hosts' ids, comma-separated (what `AppStorage` can hold; the key is from when only
     /// groups closed).
@@ -194,14 +207,56 @@ struct HomeView: View {
     /// Nothing is closed to a filter: what is typed is looked for everywhere.
     private var closed: Set<String> { query.isEmpty ? Set(closedRows.split(separator: ",").map(String.init)) : [] }
 
+    /// Single-pass O(T) grouping of open tabs and floating panes by host key.
+    private func indexSessions() -> [String: HostSidebarEntry] {
+        var sessionsByHost: [String: [TerminalSession]] = [:]
+        var rowsByHost: [String: [SessionRowItem]] = [:]
+        var hasTabs: Set<String> = []
+        var hasLiveTab: Set<String> = []
+        for tab in workspace.tabs {
+            let tabAlive = !workspace.hasEnded(tab)
+            var byHost: [String: [TerminalSession]] = [:]
+            var hostOrder: [String] = []
+            for sid in tab.root.sessionIds {
+                guard let s = workspace.sessions[sid] else { continue }
+                let key = s.hostID ?? Workspace.thisMac
+                if byHost[key] == nil { hostOrder.append(key) }
+                byHost[key, default: []].append(s)
+            }
+            for key in hostOrder {
+                guard let group = byHost[key] else { continue }
+                hasTabs.insert(key)
+                if tabAlive { hasLiveTab.insert(key) }
+                sessionsByHost[key, default: []].append(contentsOf: group)
+                rowsByHost[key, default: []].append(SessionRowItem(id: "tab:\(tab.id):\(key)", tab: tab, sessions: group))
+            }
+        }
+        for sid in workspace.floating {
+            guard let s = workspace.sessions[sid] else { continue }
+            let key = s.hostID ?? Workspace.thisMac
+            sessionsByHost[key, default: []].append(s)
+            rowsByHost[key, default: []].append(SessionRowItem(id: "float:\(sid)", tab: nil, sessions: [s]))
+        }
+        var result: [String: HostSidebarEntry] = Dictionary(minimumCapacity: sessionsByHost.count)
+        for (key, list) in sessionsByHost {
+            let live: Bool? = hasTabs.contains(key) ? hasLiveTab.contains(key) : nil
+            result[key] = HostSidebarEntry(sessions: list, rows: rowsByHost[key] ?? [], live: live)
+        }
+        return result
+    }
+
     var body: some View {
         let groups = workspace.homeGroups(matching: query)
         let closed = closed
+        let byHost = indexSessions()
         let rows = groups.flatMap { group in group.folder.map { closed.contains($0.id) } == true ? [] : group.rows }
         // What the arrows step through: each host, then the sessions it shows.
-        let ids = rows.flatMap { row in
-            [row.id] + (closed.contains(row.id) || workspace.sessions(of: row.id).isEmpty ? []
-                : workspace.sessionRows(of: row.id).map { shown(of: $0).id } + workspace.liveRows(of: row.id).map(\.id))
+        let ids = rows.flatMap { row -> [String] in
+            let entry = byHost[row.id]
+            let empty = entry?.sessions.isEmpty ?? true
+            return [row.id] + (closed.contains(row.id) || empty ? []
+                : (entry?.rows.map { Self.shown(of: $0, selection: selection).id } ?? [])
+                    + workspace.liveRows(of: row.id).map(\.id))
         }
         let active = workspace.shown == nil ? nil : workspace.activeSession?.id
         VStack(alignment: .leading, spacing: 0) {
@@ -211,7 +266,7 @@ struct HomeView: View {
                 VStack(alignment: .leading, spacing: 0) {
                     // A group is its folder (nil: the hosts in none), so rows keep their place while a search narrows.
                     ForEach(groups, id: \.folder?.id) { group in
-                        section(group.folder, group.title, group.rows, closed)
+                        section(group.folder, group.title, group.rows, closed, byHost)
                     }
                     if rows.isEmpty, !query.isEmpty {
                         Text("No hosts match “\(query)”").font(Theme.body).foregroundStyle(.secondary)
@@ -221,21 +276,23 @@ struct HomeView: View {
                 }
                 .padding(.horizontal, Theme.rowInset)
                 .animation(Theme.motion, value: selection)
-                .animation(Theme.motion, value: hovered)
+                .animation(Theme.motion, value: closedRows) // the rows follow a folder opening or closing
+                .animation(Theme.motion, value: ids) // and what a search finds, hosts loading, added, deleted, sessions opening
                 .animation(Theme.motion, value: workspace.dropTarget)
             }
             .scrollBounceBehavior(.basedOnSize)
-            footer
+            HomeFooterView()
         }
         .frame(width: Theme.sidebarWidth)
-        .animation(Theme.motion, value: closedRows) // the rows follow a folder opening or closing
-        .animation(Theme.motion, value: ids)  // and what a search finds, hosts loading, added, deleted, sessions opening
         // A pane beside the panes, so their radius.
         .glassEffect(.regular, in: .rect(cornerRadius: Theme.paneRadius, style: .continuous))
         // The first row stays selected until the user picks another (the list fills in once the hosts load).
+        // A session in a closed host is among no rows and is the selection still: its host's row stands for it
+        // (`mark`). Taken for gone, the pill went to the first row whenever a folder closed.
         .onChange(of: ids, initial: true) { old, ids in
-            if selection == old.first || !ids.contains(selection ?? "") {
-                selection = active.flatMap { ids.contains($0) ? $0 : nil } ?? ids.first
+            let listed = { (id: String?) in id.map { ids.contains($0) || workspace.sessions[$0] != nil } ?? false }
+            if selection == old.first || !listed(selection) {
+                selection = active.flatMap { listed($0) ? $0 : nil } ?? ids.first
             }
         }
         // The pill follows the session that has the keys, however it got them (a click here or in a pane, a tab below).
@@ -318,7 +375,146 @@ struct HomeView: View {
         .padding(.bottom, 6)
     }
 
-    private var footer: some View {
+    // MARK: Tree
+
+    /// One group: its folder row, then its hosts a level in, each with its sessions a level further. The hosts in no
+    /// group stand at the top level. A host dropped anywhere on a group joins it; on the hosts in none, it leaves its
+    /// group.
+    private func section(_ folder: Folder?, _ title: String?, _ rows: [HomeRow], _ closed: Set<String>,
+                         _ byHost: [String: HostSidebarEntry]) -> some View {
+        let isClosed = folder.map { closed.contains($0.id) } == true
+        let zone = folder?.id ?? ""
+        let level = folder == nil ? 0 : 1
+        return VStack(alignment: .leading, spacing: 0) {
+            if let folder, let title {
+                GroupRowView(folder: folder, title: title, count: rows.count, closed: isClosed,
+                             selected: selection == folder.id, pill: pill,
+                             onToggle: { toggle(folder.id) },
+                             onDelete: { pendingGroupDelete = folder })
+            }
+            if !isClosed {
+                VStack(alignment: .leading, spacing: 0) {
+                    ForEach(rows) { host in
+                        let entry = byHost[host.id]
+                        let sessions = entry?.sessions ?? []
+                        let hostClosed = closed.contains(host.id)
+                        let mark = hostClosed ? sessions.first { $0.id == selection }?.id ?? host.id : host.id
+                        HostRowView(row: host, level: level, sessions: sessions, live: entry?.live,
+                                    closed: hostClosed, selected: selection == mark, pill: pill,
+                                    onToggle: { toggle(host.id) },
+                                    onSelect: { id, focusSearch in
+                                        selection = id
+                                        if focusSearch { focused = true }
+                                    },
+                                    onRegroup: { if let connection = host.host { regroup(connection, $0) } },
+                                    onDelete: { pendingDelete = $0 })
+                            .transition(.opacity)
+                        if !hostClosed, !sessions.isEmpty {
+                            VStack(spacing: 0) {
+                                ForEach(entry?.rows ?? []) { item in
+                                    let shownSession = Self.shown(of: item, selection: selection)
+                                    SessionRowView(item: item, shown: shownSession, level: level + 1,
+                                                   selected: selection == shownSession.id, pill: pill,
+                                                   onSelect: { selection = $0 })
+                                        .transition(.opacity)
+                                }
+                                ForEach(workspace.liveRows(of: host.id)) { live in
+                                    LiveRowView(row: live, level: level + 1, selected: selection == live.id, pill: pill)
+                                        .transition(.opacity)
+                                }
+                            }
+                            .background(alignment: .leading) { HomeLayout.guide(level: level) }
+                            .transition(.opacity)
+                        }
+                    }
+                    if folder != nil, rows.isEmpty {
+                        Text("Drag a host here").font(Theme.caption).foregroundStyle(.tertiary)
+                            .padding(.leading, HomeLayout.inset(1) + Theme.treeSlot)
+                            .frame(maxWidth: .infinity, minHeight: Theme.sessionRow, alignment: .leading)
+                    }
+                }
+                .background(alignment: .leading) { if folder != nil { HomeLayout.guide(level: 0) } }
+                .transition(.opacity)
+            }
+        }
+        .padding(.top, folder == nil ? 0 : Theme.paneGap) // a group stands a little apart from what is above it
+        .dropOutline(workspace.dropTarget == zone, radius: Theme.rowPill / 2 - 4)
+        .dropDestination(for: Dragged.self) { drags, _ in
+            guard let host = workspace.connections.first(where: { host in drags.contains { $0.kind == .host && $0.id == host.id } }) else { return false }
+            regroup(host, folder?.id)
+            return true
+        } isTargeted: { over in
+            if over { workspace.dropTarget = zone } else if workspace.dropTarget == zone { workspace.dropTarget = nil }
+        }
+    }
+
+    private func toggle(_ id: String) {
+        var ids = Set(closedRows.split(separator: ",").map(String.init))
+        if !ids.insert(id).inserted { ids.remove(id) }
+        closedRows = ids.sorted().joined(separator: ",")
+    }
+
+    /// The session a row of several stands for: the one that has the keys, else the one its tab shows, else the first.
+    private static func shown(of item: SessionRowItem, selection: String?) -> TerminalSession {
+        let row = item.sessions
+        return row.first { $0.id == selection }
+            ?? row.first { $0.id == item.tab?.root.findLeaf(item.tab?.activePaneId)?.sessionId }
+            ?? row[0]
+    }
+
+    private func regroup(_ host: Connection, _ folderID: String?) {
+        guard host.folderID != folderID else { return }
+        workspace.change("Couldn’t Move the Host") { try await workspace.move(host, toGroup: folderID) }
+    }
+
+    private func move(_ step: Int, in ids: [String]) -> KeyPress.Result {
+        guard !ids.isEmpty else { return .handled }
+        let index = selection.flatMap(ids.firstIndex) ?? (step > 0 ? -1 : ids.count)
+        selection = ids[min(max(index + step, 0), ids.count - 1)]
+        return .handled
+    }
+}
+
+@MainActor
+private enum HomeLayout {
+    static func inset(_ level: Int) -> CGFloat { 6 + CGFloat(level) * Theme.treeIndent }
+    static func pillStart(_ level: Int) -> CGFloat { level == 0 ? 0 : inset(level - 1) + Theme.treeSlot }
+
+    static func guide(level: Int) -> some View {
+        Rectangle().fill(.separator).frame(width: 1).padding(.leading, inset(level) + Theme.treeSlot / 2).padding(.vertical, 2)
+            .accessibilityHidden(true)
+    }
+
+    static func chevron(visible: Bool, closed: Bool, toggle: @escaping () -> Void) -> some View {
+        ZStack {
+            if visible {
+                Button(closed ? "Open" : "Close", systemImage: "chevron.right", action: toggle)
+                    .labelStyle(.iconOnly).buttonStyle(.plain)
+                    .font(.system(size: 9, weight: .semibold)).foregroundStyle(.secondary)
+                    .rotationEffect(.degrees(closed ? 0 : 90))
+                    .frame(width: Theme.treeSlot, height: Theme.treeSlot).contentShape(.rect)
+                    .transition(.opacity)
+            }
+        }
+        .frame(width: Theme.treeSlot)
+        .animation(Theme.motion, value: closed)
+    }
+
+    @ViewBuilder static func highlight(hovering: Bool, selected: Bool, pill: Namespace.ID) -> some View {
+        let shape = RoundedRectangle(cornerRadius: Theme.rowPill / 2 - 4, style: .continuous)
+        shape.fill(.fill.quaternary).opacity(hovering && !selected ? 1 : 0)
+        if selected {
+            // Lighter than the card in both appearances: white in light mode, translucent white in dark. One
+            // pill for the list, so it glides from row to row.
+            shape.fill(Color(nsColor: .controlColor)).matchedGeometryEffect(id: "selection", in: pill)
+        }
+    }
+}
+
+private struct HomeFooterView: View {
+    @Environment(Workspace.self) private var workspace
+
+    var body: some View {
         VStack(spacing: 0) {
             Divider().padding(.horizontal, Theme.rowInset).padding(.top, 7)
             HStack {
@@ -342,95 +538,24 @@ struct HomeView: View {
             .frame(height: Theme.footerHeight)
         }
     }
+}
 
-    // MARK: Tree
+/// A group as a folder: local hover state so pointer motion only redraws this row.
+private struct GroupRowView: View {
+    let folder: Folder
+    let title: String
+    let count: Int
+    let closed: Bool
+    let selected: Bool
+    let pill: Namespace.ID
+    let onToggle: () -> Void
+    let onDelete: () -> Void
+    @Environment(Workspace.self) private var workspace
+    @ViewState private var hovering = false
 
-    /// One group: its folder row, then its hosts a level in, each with its sessions a level further. The hosts in no
-    /// group stand at the top level. A host dropped anywhere on a group joins it; on the hosts in none, it leaves its
-    /// group.
-    private func section(_ folder: Folder?, _ title: String?, _ rows: [HomeRow], _ closed: Set<String>) -> some View {
-        let isClosed = folder.map { closed.contains($0.id) } == true
-        let zone = folder?.id ?? ""
-        let level = folder == nil ? 0 : 1
-        return VStack(alignment: .leading, spacing: 0) {
-            if let folder, let title { groupRow(folder, title, count: rows.count, closed: isClosed) }
-            if !isClosed {
-                VStack(alignment: .leading, spacing: 0) {
-                    ForEach(rows) { host in
-                        let sessions = workspace.sessions(of: host.id)
-                        let hostClosed = closed.contains(host.id)
-                        hostRow(host, level: level, sessions: sessions, closed: hostClosed).transition(.opacity)
-                        if !hostClosed, !sessions.isEmpty {
-                            VStack(spacing: 0) {
-                                ForEach(workspace.sessionRows(of: host.id), id: \.first?.id) {
-                                    sessionRow($0, level: level + 1).transition(.opacity)
-                                }
-                                ForEach(workspace.liveRows(of: host.id)) { liveRow($0, level: level + 1).transition(.opacity) }
-                            }
-                            .background(alignment: .leading) { guide(level: level) }
-                            .transition(.opacity)
-                        }
-                    }
-                    if folder != nil, rows.isEmpty {
-                        Text("Drag a host here").font(Theme.caption).foregroundStyle(.tertiary)
-                            .padding(.leading, inset(1) + Theme.treeSlot)
-                            .frame(maxWidth: .infinity, minHeight: Theme.sessionRow, alignment: .leading)
-                    }
-                }
-                .background(alignment: .leading) { if folder != nil { guide(level: 0) } }
-                .transition(.opacity)
-            }
-        }
-        .padding(.top, folder == nil ? 0 : Theme.paneGap) // a group stands a little apart from what is above it
-        .dropOutline(workspace.dropTarget == zone, radius: Theme.rowPill / 2 - 4)
-        .dropDestination(for: Dragged.self) { drags, _ in
-            guard let host = workspace.connections.first(where: { host in drags.contains { $0.kind == .host && $0.id == host.id } }) else { return false }
-            regroup(host, folder?.id)
-            return true
-        } isTargeted: { over in
-            if over { workspace.dropTarget = zone } else if workspace.dropTarget == zone { workspace.dropTarget = nil }
-        }
-    }
-
-    /// Where a row of `level` starts, from the list's edge.
-    private func inset(_ level: Int) -> CGFloat { 6 + CGFloat(level) * Theme.treeIndent }
-
-    /// Where its pill starts: at the edge for the top level, else just right of the guide line it hangs from, so the
-    /// line never runs through a selection.
-    private func pillStart(_ level: Int) -> CGFloat { level == 0 ? 0 : inset(level - 1) + Theme.treeSlot }
-
-    /// The line down from a folder's chevron, beside what it holds.
-    private func guide(level: Int) -> some View {
-        Rectangle().fill(.separator).frame(width: 1).padding(.leading, inset(level) + Theme.treeSlot / 2).padding(.vertical, 2)
-            .accessibilityHidden(true)
-    }
-
-    /// A folder's chevron, in its slot; a row that holds nothing keeps the slot, so names line up.
-    private func chevron(_ id: String?, closed: Bool) -> some View {
-        ZStack {
-            if let id {
-                Button(closed ? "Open" : "Close", systemImage: "chevron.right") { toggle(id) }
-                    .labelStyle(.iconOnly).buttonStyle(.plain)
-                    .font(.system(size: 9, weight: .semibold)).foregroundStyle(.secondary)
-                    .rotationEffect(.degrees(closed ? 0 : 90))
-                    .frame(width: Theme.treeSlot, height: Theme.treeSlot).contentShape(.rect)
-                    .transition(.opacity)
-            }
-        }
-        .frame(width: Theme.treeSlot)
-        .animation(Theme.motion, value: closed)
-    }
-
-    private func toggle(_ id: String) {
-        var ids = Set(closedRows.split(separator: ",").map(String.init))
-        if !ids.insert(id).inserted { ids.remove(id) }
-        closedRows = ids.sorted().joined(separator: ",")
-    }
-
-    /// A group as a folder: click to close or open it; rename and delete from its menu.
-    private func groupRow(_ folder: Folder, _ title: String, count: Int, closed: Bool) -> some View {
+    var body: some View {
         HStack(spacing: 4) {
-            chevron(folder.id, closed: closed)
+            HomeLayout.chevron(visible: true, closed: closed, toggle: onToggle)
             Image(systemName: closed ? "folder.fill" : "folder").foregroundStyle(.secondary).frame(width: Theme.treeIcon)
                 .contentTransition(.symbolEffect(.replace)).accessibilityHidden(true)
             // Quieter than a host's name: a folder is where hosts are, not something to open.
@@ -438,17 +563,18 @@ struct HomeView: View {
             Spacer(minLength: 8)
             Text("\(count)").font(Theme.chromeRegular).monospacedDigit().foregroundStyle(.tertiary)
         }
-        .padding(.leading, inset(0))
+        .padding(.leading, HomeLayout.inset(0))
         .padding(.trailing, Theme.cardInset - Theme.rowInset)
         .frame(height: Theme.treeRow)
-        .background { highlight(folder.id) }
-        .onHover { hovered = $0 ? folder.id : (hovered == folder.id ? nil : hovered) }
+        .background { HomeLayout.highlight(hovering: hovering, selected: selected, pill: pill) }
+        .animation(Theme.motion, value: hovering)
+        .onHover { hovering = $0 }
         .padding(.vertical, 1) // a host row's pitch
         .contentShape(.rect)
-        .onTapGesture { toggle(folder.id) }
+        .onTapGesture(perform: onToggle)
         .contextMenu {
             Button("Rename…") { workspace.naming = GroupNaming(folder: folder, name: folder.name) }
-            Button("Delete Group…", role: .destructive) { pendingGroupDelete = folder }
+            Button("Delete Group…", role: .destructive, action: onDelete)
         }
         .help(closed ? "Show this group’s hosts" : "Hide this group’s hosts")
         .accessibilityElement(children: .combine)
@@ -456,15 +582,27 @@ struct HomeView: View {
         .accessibilityValue(closed ? "Collapsed" : "Expanded")
         .accessibilityAddTraits([.isHeader, .isButton])
     }
+}
 
-    /// A host, the folder of its sessions.
-    private func hostRow(_ row: HomeRow, level: Int, sessions: [TerminalSession], closed: Bool) -> some View {
-        let live = workspace.liveState(row.id)
-        // Closed, it stands for the session inside that has the keys.
-        let mark = closed ? sessions.first { $0.id == selection }?.id ?? row.id : row.id
-        let isHovered = hovered == row.id
-        return HStack(spacing: 4) {
-            chevron(sessions.isEmpty ? nil : row.id, closed: closed)
+/// A host, the folder of its sessions: local hover state so moving across hosts never invalidates sibling rows.
+private struct HostRowView: View {
+    let row: HomeRow
+    let level: Int
+    let sessions: [TerminalSession]
+    let live: Bool?
+    let closed: Bool
+    let selected: Bool
+    let pill: Namespace.ID
+    let onToggle: () -> Void
+    let onSelect: (String?, Bool) -> Void
+    let onRegroup: (String?) -> Void
+    let onDelete: (Connection) -> Void
+    @Environment(Workspace.self) private var workspace
+    @ViewState private var hovering = false
+
+    var body: some View {
+        HStack(spacing: 4) {
+            HomeLayout.chevron(visible: false, closed: closed, toggle: {}) // its slot: the chevron lies over the row, below
             Image(systemName: row.id == Workspace.thisMac ? "laptopcomputer" : "server.rack")
                 .foregroundStyle(live == true ? .primary : .secondary).frame(width: Theme.treeIcon).accessibilityHidden(true)
             Text(row.name).font(Theme.bodyStrong).lineLimit(1).layoutPriority(1)
@@ -474,9 +612,9 @@ struct HomeView: View {
                     .transition(.opacity)
             }
             Spacer(minLength: 8)
-            // One slot for what the row says and what it does, so it keeps its width under the pointer.
+            // One slot for what the row says and what it does, keeping steady horizontal padding under the pointer.
             ZStack(alignment: .trailing) {
-                if isHovered {
+                if hovering {
                     // What to open on it: its terminal or its files.
                     Menu {
                         NewTabItems(terminal: { workspace.openTab(for: Dragged(kind: .host, id: row.id)) },
@@ -492,42 +630,55 @@ struct HomeView: View {
                 } else {
                     Text(closed && !sessions.isEmpty ? "\(sessions.count)" : row.detail)
                         .font(Theme.chromeRegular).monospacedDigit().foregroundStyle(.secondary).lineLimit(1)
+                        .padding(.trailing, Theme.cardInset - Theme.rowInset - 4)
                         .transition(.opacity)
                 }
             }
         }
-        .padding(.leading, inset(level) - pillStart(level))
-        .padding(.trailing, isHovered ? 4 : Theme.cardInset - Theme.rowInset)
+        .padding(.leading, HomeLayout.inset(level) - HomeLayout.pillStart(level))
+        .padding(.trailing, 4)
         .frame(height: Theme.treeRow)
         .animation(Theme.motion, value: live) // the dot arrives, greys and leaves with its session
-        .background { highlight(mark) }
-        .onHover { hovered = $0 ? row.id : (hovered == row.id ? nil : hovered) }
-        .padding(.leading, pillStart(level))
+        .animation(Theme.motion, value: hovering)
+        .background { HomeLayout.highlight(hovering: hovering, selected: selected, pill: pill) }
+        .padding(.leading, HomeLayout.pillStart(level))
         .padding(.vertical, 1)
         .contentShape(.rect)
-        .simultaneousGesture(TapGesture().onEnded {
+        // One gesture for both clicks, told apart by the event's own count, as a session's row has: with a gesture of
+        // two taps beside a simultaneous one of one, clicks on the list were reported late and at times not taken.
+        .onTapGesture {
+            let second = NSApp.currentEvent?.clickCount == 2
             // A host with sessions shows its tab (the pill goes to the session shown); one without is only selected.
             if live != nil {
                 workspace.show(row.id)
-                selection = workspace.activeSession?.id
+                onSelect(workspace.activeSession?.id, false)
             } else {
-                selection = row.id
-                focused = true
+                onSelect(row.id, !second)
             }
-        })
-        .onTapGesture(count: 2) { workspace.open(row.id) }
+            // And, as a group's row does, it opens or closes its folder; the second click of two gives it back as
+            // it was, and opens a new tab on the host.
+            if !sessions.isEmpty { onToggle() }
+            if second { workspace.open(row.id) }
+        }
         // Onto a group (a saved host joins it), or onto the main panel: a new tab on this host.
         .draggable(Dragged(kind: .host, id: row.id)) {
             DragChip(title: row.name, systemImage: row.host == nil ? "laptopcomputer" : "server.rack")
         }
-        .contextMenu { hostMenu(row) }
+        // The chevron lies over the row, not in it: a click on it is the folder's alone. In the row, it would be the
+        // row's as well, which opens or closes the folder too: twice, so not at all.
+        .overlay(alignment: .leading) {
+            HomeLayout.chevron(visible: !sessions.isEmpty, closed: closed, toggle: onToggle)
+                .padding(.leading, HomeLayout.inset(level))
+        }
+        .onHover { hovering = $0 } // over the chevron too
+        .contextMenu { hostMenu }
         .accessibilityElement(children: .combine)
         .accessibilityValue(live == true ? "Connected" : live == false ? "Session ended" : "")
-        .accessibilityAddTraits(selection == mark ? [.isButton, .isSelected] : .isButton)
+        .accessibilityAddTraits(selected ? [.isButton, .isSelected] : .isButton)
         .accessibilityAction { workspace.open(row.id) }
     }
 
-    @ViewBuilder private func hostMenu(_ row: HomeRow) -> some View {
+    @ViewBuilder private var hostMenu: some View {
         Button("New Terminal Tab") { workspace.openTab(for: Dragged(kind: .host, id: row.id)) }
         if let host = row.host {
             Button("New Files Tab") { workspace.connect(to: host, files: true) }
@@ -537,36 +688,49 @@ struct HomeView: View {
             Menu("Move to Group") {
                 let groups = workspace.folders.filter { $0.objectType == .connection && $0.deletedAt == nil }
                     .sorted { $0.name.localizedStandardCompare($1.name) == .orderedAscending }
-                Toggle("None", isOn: Binding(get: { host.folderID == nil }, set: { _ in regroup(host, nil) }))
+                Toggle("None", isOn: Binding(get: { host.folderID == nil }, set: { _ in onRegroup(nil) }))
                 ForEach(groups) { folder in
-                    Toggle(folder.name, isOn: Binding(get: { host.folderID == folder.id }, set: { _ in regroup(host, folder.id) }))
+                    Toggle(folder.name, isOn: Binding(get: { host.folderID == folder.id }, set: { _ in onRegroup(folder.id) }))
                 }
                 Divider()
                 Button("New Group…") { workspace.naming = GroupNaming(host: host) }
             }
             Divider()
-            Button("Delete…", role: .destructive) { pendingDelete = host }
+            Button("Delete…", role: .destructive) { onDelete(host) }
         }
     }
+}
 
-    /// The session a row of several stands for: the one that has the keys, else the one its tab shows, else the first.
-    private func shown(of row: [TerminalSession]) -> TerminalSession {
-        let tab = workspace.layout.splitTabs.first { $0.root.sessionIds.contains(row[0].id) }
-        return row.first { $0.id == selection } ?? row.first { $0.id == tab?.root.findLeaf(tab?.activePaneId)?.sessionId } ?? row[0]
-    }
+/// A tab of the host above it, as a file in its folder: local hover and inline rename state.
+private struct SessionRowView: View {
+    let item: SessionRowItem
+    let shown: TerminalSession
+    let level: Int
+    let selected: Bool
+    let pill: Namespace.ID
+    let onSelect: (String) -> Void
+    @Environment(Workspace.self) private var workspace
+    @ViewState private var hovering = false
+    @ViewState private var draft = ""
+    @FocusState private var naming: Bool
 
-    /// A tab of the host above it, as a file in its folder: its panes on that host together in one row, an icon
-    /// for each, stacked (a terminal, or the host's files). A click shows the tab; dragged onto the main panel, it
-    /// opens another session like it in a new tab.
-    private func sessionRow(_ row: [TerminalSession], level: Int) -> some View {
-        let session = shown(of: row)
+    var body: some View {
+        let row = item.sessions
+        let session = shown
         let id = session.id
         let ended = row.allSatisfy(\.ended)
-        let tab = row.count > 1 ? workspace.layout.splitTabs.first { $0.root.sessionIds.contains(id) } : nil
-        let title = tab?.name ?? workspace.label(of: session)
+        let title = item.tab?.name ?? workspace.label(of: session)
         let symbol = session.showsFiles ? TerminalSession.filesSymbol : "terminal"
+        let agent = workspace.agent(in: row.map(\.id))
         let close = { row.forEach { workspace.close($0.id) } }
-        return HStack(spacing: 4) {
+        let renaming = workspace.renaming == id
+        let rename = { workspace.renaming = id }
+        // What is typed names the session; left as it was, the session keeps the name its shell gives it.
+        let named = {
+            if workspace.renaming == id, draft != title { workspace.rename(id, to: draft) }
+            workspace.renaming = nil
+        }
+        HStack(spacing: 4) {
             // The icon of the pane it stands for; over it the top edge of each card under it, a stack of the tab's panes.
             Image(systemName: symbol).font(Theme.chromeRegular)
                 .overlay(alignment: .top) {
@@ -577,41 +741,84 @@ struct HomeView: View {
                 }
                 .offset(y: CGFloat(min(row.count - 1, Theme.stackMost)) * Theme.stackRise / 2) // the stack, not its top card, is centred
                 .foregroundStyle(.secondary).frame(width: Theme.treeIcon).accessibilityHidden(true)
-            Text(title).font(Theme.body).lineLimit(1)
-            Spacer(minLength: 4)
-            if hovered == id {
-                Button("Close", systemImage: "xmark", action: close)
-                    .labelStyle(.iconOnly).buttonStyle(PaneButton())
-                    .help(row.count == 1 ? "Close this session" : "Close these \(row.count) sessions")
-                    .transition(Theme.arrival)
+            if renaming {
+                TextField("Name", text: $draft, prompt: Text(session.showsFiles ? "Files" : session.title))
+                    .textFieldStyle(.plain).font(Theme.body)
+                    .focused($naming)
+                    .onAppear {
+                        draft = title
+                        naming = true
+                    }
+                    .onSubmit {
+                        named()
+                        workspace.focusActive()
+                    }
+                    .onExitCommand {
+                        workspace.renaming = nil
+                        workspace.focusActive()
+                    }
+                    .onChange(of: naming) { if !$1 { named() } } // a click elsewhere keeps what was typed, as in Finder
+            } else {
+                Text(title).font(Theme.body).lineLimit(1)
             }
+            Spacer(minLength: 4)
+            // Fixed trailing slot so hovering Close never shifts the row's label.
+            ZStack {
+                if hovering, !renaming {
+                    Button("Close", systemImage: "xmark", action: close)
+                        .labelStyle(.iconOnly).buttonStyle(PaneButton())
+                        .help(row.count == 1 ? "Close this session" : "Close these \(row.count) sessions")
+                        .transition(Theme.arrival)
+                } else if let agent, !ended {
+                    // Where Close comes under the pointer, as a tab's state is.
+                    AgentMark(agent: agent, size: 10, weight: .medium).transition(Theme.arrival)
+                }
+            }
+            .frame(width: Theme.paneButton)
         }
         .foregroundStyle(ended ? .secondary : .primary)
-        .modifier(Leaf(start: inset(level) + Theme.treeSlot + 4, pill: pillStart(level)) { highlight(id) })
-        .onHover { hovered = $0 ? id : (hovered == id ? nil : hovered) }
+        .modifier(Leaf(start: HomeLayout.inset(level) + Theme.treeSlot + 4, pill: HomeLayout.pillStart(level)) {
+            HomeLayout.highlight(hovering: hovering, selected: selected, pill: pill)
+        })
+        .animation(Theme.motion, value: hovering)
+        .onHover { hovering = $0 }
         .onTapGesture {
-            selection = id
+            // The second click of a double click names it; a tap gesture of its own for two would hold back the first.
+            if NSApp.currentEvent?.clickCount == 2 { return rename() }
+            onSelect(id)
             workspace.reveal(id)
         }
         .draggable(Dragged(kind: .session, id: id)) { DragChip(title: title, systemImage: symbol) }
-        .contextMenu { Button(row.count == 1 ? "Close" : "Close \(row.count) Sessions", action: close) }
+        .contextMenu {
+            Button("Rename…", action: rename)
+            Button(row.count == 1 ? "Close" : "Close \(row.count) Sessions", action: close)
+        }
         .help(ended ? "\(title) — ended" : title)
         .accessibilityElement(children: .combine)
-        .accessibilityLabel("\(title), \(row.count == 1 ? "session" : "\(row.count) sessions")\(ended ? ", ended" : "")")
-        .accessibilityAddTraits(selection == id ? [.isButton, .isSelected] : .isButton)
+        .accessibilityLabel("\(title), \(row.count == 1 ? "session" : "\(row.count) sessions")\(ended ? ", ended" : agent.map { ", agent \($0.rawValue)" } ?? "")")
+        .accessibilityAddTraits(selected ? [.isButton, .isSelected] : .isButton)
         .accessibilityAction { workspace.reveal(id) }
+        .accessibilityAction(named: "Rename", rename)
         .accessibilityAction(named: "Close", close)
     }
+}
 
-    /// A session live on the host that is not open here: another device's, or one this Mac left running. A click
-    /// opens it in a tab: the same shell, shared.
-    private func liveRow(_ row: LiveRow, level: Int) -> some View {
-        let id = row.id, live = row.session
+/// A session live on the host that is not open here: local hover state.
+private struct LiveRowView: View {
+    let row: LiveRow
+    let level: Int
+    let selected: Bool
+    let pill: Namespace.ID
+    @Environment(Workspace.self) private var workspace
+    @ViewState private var hovering = false
+
+    var body: some View {
+        let live = row.session
         let folder = live.cwd?.split(separator: "/").last.map(String.init)
         let named = [row.host, folder].compactMap(\.self)
         let title = named.isEmpty ? "Session" : named.joined(separator: " · ")
         let note = live.clients > 0 ? "Open on another device" : "Left running on the host"
-        return HStack(spacing: 4) {
+        HStack(spacing: 4) {
             Image(systemName: "rectangle.connected.to.line.below").font(Theme.chromeRegular).frame(width: Theme.treeIcon)
                 .accessibilityHidden(true)
             Text(title).font(Theme.body).lineLimit(1)
@@ -623,8 +830,11 @@ struct HomeView: View {
             }
         }
         .foregroundStyle(.secondary) // not open here
-        .modifier(Leaf(start: inset(level) + Theme.treeSlot + 4, pill: pillStart(level)) { highlight(id) })
-        .onHover { hovered = $0 ? id : (hovered == id ? nil : hovered) }
+        .modifier(Leaf(start: HomeLayout.inset(level) + Theme.treeSlot + 4, pill: HomeLayout.pillStart(level)) {
+            HomeLayout.highlight(hovering: hovering, selected: selected, pill: pill)
+        })
+        .animation(Theme.motion, value: hovering)
+        .onHover { hovering = $0 }
         .onTapGesture { workspace.join(row) }
         .contextMenu {
             Button("Open Here") { workspace.join(row) }
@@ -633,32 +843,8 @@ struct HomeView: View {
         .help("\(note). Click to open it here too.")
         .accessibilityElement(children: .combine)
         .accessibilityLabel("\(title), \(note.lowercased())")
-        .accessibilityAddTraits(selection == id ? [.isButton, .isSelected] : .isButton)
+        .accessibilityAddTraits(selected ? [.isButton, .isSelected] : .isButton)
         .accessibilityAction { workspace.join(row) }
         .accessibilityAction(named: "End Session") { workspace.endLive(row) }
-    }
-
-    /// A row's hover and selection.
-    @ViewBuilder private func highlight(_ id: String) -> some View {
-        let shape = RoundedRectangle(cornerRadius: Theme.rowPill / 2 - 4, style: .continuous)
-        // Always there and faded, so the hover follows the pointer from row to row.
-        shape.fill(.fill.quaternary).opacity(hovered == id && selection != id ? 1 : 0)
-        if selection == id {
-            // Lighter than the card in both appearances: white in light mode, translucent white in dark. One
-            // pill for the list, so it glides from row to row.
-            shape.fill(Color(nsColor: .controlColor)).matchedGeometryEffect(id: "selection", in: pill)
-        }
-    }
-
-    private func regroup(_ host: Connection, _ folderID: String?) {
-        guard host.folderID != folderID else { return }
-        workspace.change("Couldn’t Move the Host") { try await workspace.move(host, toGroup: folderID) }
-    }
-
-    private func move(_ step: Int, in ids: [String]) -> KeyPress.Result {
-        guard !ids.isEmpty else { return .handled }
-        let index = selection.flatMap(ids.firstIndex) ?? (step > 0 ? -1 : ids.count)
-        selection = ids[min(max(index + step, 0), ids.count - 1)]
-        return .handled
     }
 }

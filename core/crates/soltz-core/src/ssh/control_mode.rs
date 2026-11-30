@@ -77,21 +77,42 @@ impl Demux {
             }
             Mode::Control => self.buf.extend_from_slice(bytes),
         }
-        while let Some(nl) = self.buf.iter().position(|&b| b == b'\n') {
-            let mut line: Vec<u8> = self.buf.drain(..=nl).collect();
-            line.pop();
-            if line.last() == Some(&b'\r') {
-                line.pop();
+        // Scan with a read cursor instead of draining per line (avoids O(N^2) memmoves on bursts).
+        let mut pos = 0;
+        let len = self.buf.len();
+        while let Some(rel) = self.buf[pos..len].iter().position(|&b| b == b'\n') {
+            let mut end = pos + rel;
+            let next_pos = end + 1;
+            if end > pos && self.buf[end - 1] == b'\r' {
+                end -= 1;
             }
-            if let Some(event) = self.line(line) {
+            // Temporarily split the borrow by copying only when a block retains the line.
+            if let Some(event) = self.parse_line(pos, end) {
                 events.push(event);
             }
+            pos = next_pos;
             if self.mode == Mode::Exited {
                 self.buf.clear();
-                break;
+                self.shrink_buf_if_huge();
+                return events;
             }
         }
+        if pos > 0 {
+            if pos >= len {
+                self.buf.clear();
+            } else {
+                self.buf.copy_within(pos..len, 0);
+                self.buf.truncate(len - pos);
+            }
+            self.shrink_buf_if_huge();
+        }
         events
+    }
+
+    fn shrink_buf_if_huge(&mut self) {
+        if self.buf.is_empty() && self.buf.capacity() > 64 * 1024 {
+            self.buf = Vec::new();
+        }
     }
 
     fn passthrough(&mut self, end: usize, events: &mut Vec<Event>) {
@@ -136,7 +157,8 @@ impl Demux {
         self.passthrough(rest, events);
     }
 
-    fn line(&mut self, line: Vec<u8>) -> Option<Event> {
+    fn parse_line(&mut self, start: usize, end: usize) -> Option<Event> {
+        let line = &self.buf[start..end];
         let mut fields = line.split(|&b| b == b' ');
         let tag = fields.next().unwrap_or_default();
         if self.block.is_some() {
@@ -151,7 +173,10 @@ impl Demux {
                 });
             }
             if let Some(block) = self.block.as_mut() {
-                block.lines.push(line);
+                // Skip allocating & storing unsolicited other-client block lines that `%end` discards.
+                if block.ours {
+                    block.lines.push(line.to_vec());
+                }
             }
             return None;
         }
@@ -183,17 +208,27 @@ pub fn decode_octal(data: &[u8]) -> Vec<u8> {
     let mut out = Vec::with_capacity(data.len());
     let mut i = 0;
     while i < data.len() {
+        let Some(rel) = data[i..].iter().position(|&b| b == b'\\') else {
+            out.extend_from_slice(&data[i..]);
+            break;
+        };
+        if rel > 0 {
+            out.extend_from_slice(&data[i..i + rel]);
+            i += rel;
+        }
         let digits = data
             .get(i + 1..i + 4)
-            .filter(|d| data[i] == b'\\' && d.iter().all(|b| (b'0'..=b'7').contains(b)));
+            .filter(|d| d.iter().all(|b| (b'0'..=b'7').contains(b)));
         match digits {
             Some(d) => {
-                let value = d.iter().fold(0u32, |acc, b| acc * 8 + u32::from(b - b'0'));
+                let value = (u32::from(d[0] - b'0') << 6)
+                    | (u32::from(d[1] - b'0') << 3)
+                    | u32::from(d[2] - b'0');
                 out.push(value as u8);
                 i += 4;
             }
             None => {
-                out.push(data[i]);
+                out.push(b'\\');
                 i += 1;
             }
         }
@@ -227,11 +262,20 @@ impl TerminalColors {
 }
 
 pub fn encode_input(target: &str, bytes: &[u8]) -> Vec<String> {
+    const HEX: &[u8; 16] = b"0123456789abcdef";
     bytes
         .chunks(SEND_KEYS_CHUNK)
         .map(|chunk| {
-            let hex: Vec<String> = chunk.iter().map(|b| format!("{b:02x}")).collect();
-            format!("send-keys -H -t {target} {}\n", hex.join(" "))
+            let mut cmd = String::with_capacity(16 + target.len() + chunk.len() * 3);
+            cmd.push_str("send-keys -H -t ");
+            cmd.push_str(target);
+            for &b in chunk {
+                cmd.push(' ');
+                cmd.push(HEX[(b >> 4) as usize] as char);
+                cmd.push(HEX[(b & 0x0f) as usize] as char);
+            }
+            cmd.push('\n');
+            cmd
         })
         .collect()
 }
@@ -515,8 +559,18 @@ impl ControlSession {
         }
     }
 
+    pub fn is_raw(&self) -> bool {
+        matches!(self.phase, Phase::Raw)
+    }
+
     pub fn osc7_flag(&self) -> Arc<AtomicBool> {
         Arc::clone(&self.osc7)
+    }
+
+    pub fn note_osc7_in(&self, data: &[u8]) {
+        if !self.osc7.load(Ordering::Relaxed) && find(data, b"\x1b]7;").is_some() {
+            self.osc7.store(true, Ordering::Relaxed);
+        }
     }
 
     fn target(&self) -> &str {
@@ -538,10 +592,17 @@ impl ControlSession {
 
     pub fn on_output(&mut self, bytes: &[u8]) -> Vec<Action> {
         let was_control = self.demux.is_control();
-        let mut actions = Vec::new();
+        let mut actions: Vec<Action> = Vec::new();
         for event in self.demux.feed(bytes) {
             match event {
-                Event::Passthrough(data) => actions.push(Action::Emit(data)),
+                Event::Passthrough(data) => {
+                    self.note_osc7_in(&data);
+                    if let Some(Action::Emit(prev)) = actions.last_mut() {
+                        prev.extend_from_slice(&data);
+                    } else {
+                        actions.push(Action::Emit(data));
+                    }
+                }
                 Event::RawMode => {
                     if let Phase::Undecided(queued) = std::mem::replace(&mut self.phase, Phase::Raw)
                     {
@@ -553,10 +614,12 @@ impl ControlSession {
                 Event::Output { pane, data } => {
                     let ours = self.pane.as_ref().is_none_or(|p| *p == pane);
                     if self.snapshot.is_none() && ours {
-                        if find(&data, b"\x1b]7;").is_some() {
-                            self.osc7.store(true, Ordering::Relaxed);
+                        self.note_osc7_in(&data);
+                        if let Some(Action::Emit(prev)) = actions.last_mut() {
+                            prev.extend_from_slice(&data);
+                        } else {
+                            actions.push(Action::Emit(data));
                         }
-                        actions.push(Action::Emit(data));
                     }
                 }
                 Event::Reply { ok, lines } => self.reply(ok, lines, &mut actions),

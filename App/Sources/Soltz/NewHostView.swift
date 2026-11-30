@@ -105,6 +105,8 @@ struct NewHostView: View {
     @ViewState private var saving = false
     @ViewState private var choosingKey = false
 
+    private static let sshDirectory = FileManager.default.homeDirectoryForCurrentUser.appending(path: ".ssh")
+
     var body: some View {
         VStack(alignment: .leading, spacing: 0) {
             Text("New host").font(Theme.title).padding(.horizontal, Theme.sheetInset).padding(.top, 20)
@@ -169,7 +171,7 @@ struct NewHostView: View {
         .glassSheet()
         .animation(Theme.motion, value: form.useKey)
         // Opens where keys live; they are in a hidden folder.
-        .fileDialogDefaultDirectory(FileManager.default.homeDirectoryForCurrentUser.appending(path: ".ssh"))
+        .fileDialogDefaultDirectory(Self.sshDirectory)
         .fileDialogBrowserOptions(.includeHiddenFiles)
         .fileImporter(isPresented: $choosingKey, allowedContentTypes: [.item]) { result in
             if case .success(let url) = result { form.keyFile = url }

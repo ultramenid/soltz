@@ -1,4 +1,5 @@
 // SPDX-License-Identifier: AGPL-3.0-only
+import Darwin
 import Foundation
 import Observation
 
@@ -62,6 +63,8 @@ public final class TransferQueue {
     static let maxSettled = 30
 
     public private(set) var transfers: [Transfer] = []
+    /// Whether any transfer rows exist, kept separate so outer containers don't redraw on every progress tick.
+    public private(set) var hasTransfers = false
     /// Open prompts, oldest first; the UI shows the first and answers it with `resolveConflict(_:_:)`.
     public private(set) var conflicts: [PendingConflict] = []
 
@@ -89,6 +92,7 @@ public final class TransferQueue {
         /// Whatever sits at `destinationPath` is replaced without asking: an edited file going back where it came from.
         var replace = false
         var onDone: (@MainActor () -> Void)?
+        var onFailed: (@MainActor () -> Void)?
     }
 
     /// - Parameter clock: seconds on a monotonic clock, for speed and ETA.
@@ -100,8 +104,11 @@ public final class TransferQueue {
     /// Where "Edit on This Mac" keeps its copies: each in a folder of its own, removed when its editing ends.
     private static let editsFolder = FileManager.default.temporaryDirectory.appending(path: "Soltz Edits")
     /// Once per launch, before any edit of this one: the copies of hosts' files an earlier run left behind (a crash,
-    /// a quit mid-edit).
-    private static let sweptEdits: Void = { try? FileManager.default.removeItem(at: editsFolder) }()
+    /// a quit mid-edit). Swept asynchronously so init never blocks the main thread.
+    private static let sweptEdits: Void = {
+        let folder = editsFolder
+        Task.detached(priority: .utility) { try? FileManager.default.removeItem(at: folder) }
+    }()
 
     /// Marks what came from a host as downloaded, as a browser does its downloads, so macOS checks an app or a
     /// script among it before its first run. Off the main actor: a folder can hold many files.
@@ -131,16 +138,18 @@ public final class TransferQueue {
     /// The rows' ids, in order.
     @discardableResult
     private func enqueue(_ items: [FileEntry], from source: any FileProvider, to destination: any FileProvider,
-                         into directory: String, replace: Bool, onDone: (@MainActor () -> Void)?) -> [String] {
+                         into directory: String, replace: Bool, onDone: (@MainActor () -> Void)?,
+                         onFailed: (@MainActor () -> Void)? = nil) -> [String] {
         // The name was chosen by whoever listed it (a host) and is joined onto the destination folder below.
         let items = items.filter { Paths.isPlainName($0.name) }
         guard !items.isEmpty else { return [] }
         let batch = UUID()
         let rows = items.map { item in
             add(Job(item: item, source: source, destination: destination,
-                    destinationPath: Paths.join(directory, item.name), replace: replace, onDone: onDone), batch: batch)
+                    destinationPath: Paths.join(directory, item.name), replace: replace, onDone: onDone, onFailed: onFailed), batch: batch)
         }
         transfers.insert(contentsOf: rows, at: 0)
+        syncHasTransfers()
         run(rows.map(\.id), batch: batch, resume: false)
         return rows.map(\.id)
     }
@@ -160,27 +169,48 @@ public final class TransferQueue {
         try? FileManager.default.createDirectory(atPath: folder, withIntermediateDirectories: true)
         let copy = Paths.join(folder, item.name)
         edits[key] = copy
-        enqueue([item], from: remote, to: local, into: folder, replace: false) { [weak self, weak remote, editInterval] in
+        enqueue([item], from: remote, to: local, into: folder, replace: false, onDone: { [weak self, weak remote, editInterval] in
             // Read before the editor has the file, so its first save counts however soon it comes.
             var saved = (try? LocalFileProvider.entry(at: copy))?.modified
             open(URL(filePath: copy))
-            // shortcut: the copy's date is read once a second, which sees every way an editor saves (in place, or a
-            // new file swapped in); watch the folder with FSEvents if many files are ever open at once.
+            // Watch both the containing folder (catches atomic rename saves) and the copy itself (catches in-place
+            // writes) via kqueue vnode events: 0% idle CPU while open, instant reaction on save.
+            let watcher = EditWatcher(folder: folder, file: copy)
+            let checkInterval = editInterval < .milliseconds(250) ? editInterval : .seconds(15)
             Task { [weak self, weak remote] in
+                defer {
+                    watcher.stop()
+                    self?.edits[key] = nil
+                    Task.detached(priority: .utility) { try? FileManager.default.removeItem(atPath: folder) }
+                }
                 var upload: String?
-                while (try? await Task.sleep(for: editInterval)) != nil, let self, let remote {
+                let ticker = Task.detached(priority: .utility) {
+                    while !Task.isCancelled {
+                        try? await Task.sleep(for: checkInterval)
+                        watcher.nudge()
+                    }
+                }
+                defer { ticker.cancel() }
+                for await _ in watcher.events {
+                    guard let self, let remote else { break }
                     // One upload of a file at a time: a save during one goes up when it ends.
-                    guard upload.flatMap({ self[$0] })?.settled != false,
-                          let entry = try? LocalFileProvider.entry(at: copy), entry.modified != saved else { continue }
+                    guard upload.flatMap({ self[$0] })?.settled != false else {
+                        Task.detached(priority: .utility) {
+                            try? await Task.sleep(for: .milliseconds(50))
+                            watcher.nudge()
+                        }
+                        continue
+                    }
+                    guard let entry = try? LocalFileProvider.entry(at: copy), entry.modified != saved else { continue }
                     saved = entry.modified
                     upload = self.enqueue([entry], from: local, to: remote, into: Paths.parent(item.path) ?? "/",
                                           replace: true, onDone: nil).first
                 }
-                self?.edits[key] = nil
-                // The host's file does not outlive its editing on this Mac.
-                try? FileManager.default.removeItem(atPath: folder)
             }
-        }
+        }, onFailed: { [weak self] in
+            if self?.edits[key] == copy { self?.edits[key] = nil }
+            Task.detached(priority: .utility) { try? FileManager.default.removeItem(atPath: folder) }
+        })
     }
 
     public func cancel(_ id: String) {
@@ -214,6 +244,7 @@ public final class TransferQueue {
         let row = add(job, batch: UUID())
         jobs[id] = nil // one retry per row: a second would copy into the same place at the same time
         transfers.insert(row, at: 0)
+        syncHasTransfers()
         run([row.id], batch: row.batch, resume: true)
     }
 
@@ -221,6 +252,7 @@ public final class TransferQueue {
     public func clearCompleted() {
         for row in transfers where row.settled { jobs[row.id] = nil }
         transfers.removeAll { $0.settled }
+        syncHasTransfers()
     }
 
     /// Answers the prompt `id`; a prompt already answered or closed is ignored.
@@ -258,14 +290,20 @@ public final class TransferQueue {
         }
     }
 
+    private func syncHasTransfers() {
+        let any = !transfers.isEmpty
+        if hasTransfers != any { hasTransfers = any }
+    }
+
     private func runOne(_ id: String, resume: Bool) async {
         guard let job = jobs[id], self[id]?.status == .queued else { return }
         update(id) { $0.status = .running }
         let (stream, events) = AsyncStream.makeStream(of: TransferEvent.self)
+        let coalescer = ProgressCoalescer { events.yield($0) }
         let runner = Self.runner(source: job.source, destination: job.destination)
         let work = Task {
             try await runner.transfer(job.item, from: job.source, to: job.destinationPath, id: id, resume: resume,
-                                      events: { events.yield($0) },
+                                      events: { coalescer.receive($0) },
                                       onConflict: { await self.ask($0, for: id) })
         }
         tasks[id] = work
@@ -273,6 +311,7 @@ public final class TransferQueue {
             for await event in stream { apply(event, to: id) }
         }
         let result = await work.result
+        coalescer.finish()
         events.finish()
         await consumer.value
         tasks[id] = nil
@@ -283,6 +322,7 @@ public final class TransferQueue {
         if dropped.remove(id) != nil {
             transfers.removeAll { $0.id == id }
             jobs[id] = nil
+            syncHasTransfers()
             return
         }
         update(id) { row in
@@ -300,8 +340,11 @@ public final class TransferQueue {
             row.settled = true
         }
         if case .success = result {
+            jobs[id] = nil
             if job.destination.isLocal, !job.source.isLocal { Self.quarantine(job.destinationPath) }
             job.onDone?()
+        } else {
+            job.onFailed?()
         }
         trim()
     }
@@ -328,6 +371,7 @@ public final class TransferQueue {
             dropped.insert(id)
             for row in transfers where row.batch == batch && row.status == .queued { jobs[row.id] = nil }
             transfers.removeAll { $0.batch == batch && $0.status == .queued }
+            syncHasTransfers()
             return .cancel
         }
     }
@@ -366,6 +410,147 @@ public final class TransferQueue {
         while settled > Self.maxSettled, let i = transfers.lastIndex(where: \.settled) {
             jobs[transfers.remove(at: i).id] = nil
             settled -= 1
+        }
+        syncHasTransfers()
+    }
+}
+
+/// Coalesces high-frequency `.progress` callbacks off `@MainActor` (at most ~12 Hz) while preserving FIFO order for
+/// all non-progress events and flushing trailing progress within 80 ms or immediately on first/completion.
+private final class ProgressCoalescer: @unchecked Sendable {
+    private let lock = NSLock()
+    private let forward: @Sendable (TransferEvent) -> Void
+    private var lastFlush: TimeInterval = 0
+    private var pending: TransferEvent?
+    private var flushScheduled = false
+    private var closed = false
+    private static let interval: TimeInterval = 0.08
+    private static let queue = DispatchQueue(label: "app.soltz.transfer-progress", qos: .utility)
+
+    init(_ forward: @escaping @Sendable (TransferEvent) -> Void) {
+        self.forward = forward
+    }
+
+    func receive(_ event: TransferEvent) {
+        lock.lock()
+        guard !closed else { lock.unlock(); return }
+        if case .progress(let transferred, let total) = event {
+            let now = ProcessInfo.processInfo.systemUptime
+            let immediate = lastFlush == 0 || (total > 0 && transferred >= total) || (now - lastFlush >= Self.interval)
+            if immediate {
+                pending = nil
+                lastFlush = now
+                lock.unlock()
+                forward(event)
+            } else {
+                pending = event
+                if !flushScheduled {
+                    flushScheduled = true
+                    let delay = max(0.01, Self.interval - (now - lastFlush))
+                    lock.unlock()
+                    Self.queue.asyncAfter(deadline: .now() + delay) { [weak self] in self?.flushPending() }
+                } else {
+                    lock.unlock()
+                }
+            }
+        } else {
+            let carry = pending
+            pending = nil
+            if carry != nil { lastFlush = ProcessInfo.processInfo.systemUptime }
+            lock.unlock()
+            if let carry { forward(carry) }
+            forward(event)
+        }
+    }
+
+    private func flushPending() {
+        lock.lock()
+        flushScheduled = false
+        guard !closed, let carry = pending else { lock.unlock(); return }
+        pending = nil
+        lastFlush = ProcessInfo.processInfo.systemUptime
+        lock.unlock()
+        forward(carry)
+    }
+
+    func finish() {
+        lock.lock()
+        closed = true
+        let carry = pending
+        pending = nil
+        lock.unlock()
+        if let carry { forward(carry) }
+    }
+}
+
+/// kqueue vnode watcher on both the edited file and its enclosing folder (so atomic rename saves and in-place writes
+/// both wake the uploader with 0% idle polling CPU).
+private final class EditWatcher: @unchecked Sendable {
+    let events: AsyncStream<Void>
+    private let continuation: AsyncStream<Void>.Continuation
+    private let queue = DispatchQueue(label: "app.soltz.edit-watch", qos: .utility)
+    private let folder: String
+    private let file: String
+    private var folderSource: (any DispatchSourceFileSystemObject)?
+    private var fileSource: (any DispatchSourceFileSystemObject)?
+    private var stopped = false
+
+    init(folder: String, file: String) {
+        self.folder = folder
+        self.file = file
+        let (stream, cont) = AsyncStream.makeStream(of: Void.self, bufferingPolicy: .bufferingNewest(1))
+        events = stream
+        continuation = cont
+        queue.async { [weak self] in self?.start() }
+    }
+
+    private func start() {
+        guard !stopped else { return }
+        let dirFD = Darwin.open(folder, O_EVTONLY)
+        if dirFD >= 0 {
+            let source = DispatchSource.makeFileSystemObjectSource(fileDescriptor: dirFD, eventMask: .write, queue: queue)
+            source.setEventHandler { [weak self] in
+                self?.rearmFile()
+                self?.continuation.yield(())
+            }
+            source.setCancelHandler { Darwin.close(dirFD) }
+            source.resume()
+            folderSource = source
+        }
+        rearmFile()
+    }
+
+    private func rearmFile() {
+        guard !stopped else { return }
+        fileSource?.cancel()
+        fileSource = nil
+        let fd = Darwin.open(file, O_EVTONLY)
+        guard fd >= 0 else { return }
+        let source = DispatchSource.makeFileSystemObjectSource(fileDescriptor: fd, eventMask: [.write, .attrib, .rename, .delete], queue: queue)
+        source.setEventHandler { [weak self] in
+            if source.data.contains(.rename) || source.data.contains(.delete) {
+                self?.rearmFile()
+            }
+            self?.continuation.yield(())
+        }
+        source.setCancelHandler { Darwin.close(fd) }
+        source.resume()
+        fileSource = source
+    }
+
+    func nudge() {
+        continuation.yield(())
+    }
+
+    func stop() {
+        queue.async { [weak self] in
+            guard let self, !self.stopped else { return }
+            self.stopped = true
+            self.fileSource?.cancel()
+            self.fileSource = nil
+            self.folderSource?.cancel()
+            self.folderSource = nil
+            self.continuation.finish()
         }
     }
 }

@@ -8,9 +8,10 @@ import UniformTypeIdentifiers
 /// The store stamps `updated_at` and `clocks`.
 public struct HostEditor: View {
     @ViewState private var form: HostForm
-    @ViewState private var serialPorts = HostEditor.detectedSerialPorts()
+    @ViewState private var serialPorts: [String] = []
     @ViewState private var choosingKey = false
     @ViewState private var keyProblem: String?
+    private static let sshDirectory = FileManager.default.homeDirectoryForCurrentUser.appending(path: ".ssh")
     private let motion: Animation?
     private let compactWidth: CGFloat?
     private let storedKey: String?
@@ -132,8 +133,12 @@ public struct HostEditor: View {
         .frame(minWidth: compact ? nil : 520, idealWidth: compact ? nil : 580,
                minHeight: compact ? nil : 520, idealHeight: compact ? nil : 720)
         .animation(motion, value: form.useKey)
+        .task(id: form.type) {
+            guard form.type == .serial, serialPorts.isEmpty else { return }
+            serialPorts = await Task.detached(priority: .userInitiated) { Self.detectedSerialPorts() }.value
+        }
         // Opens where keys live; they are in a hidden folder.
-        .fileDialogDefaultDirectory(FileManager.default.homeDirectoryForCurrentUser.appending(path: ".ssh"))
+        .fileDialogDefaultDirectory(Self.sshDirectory)
         .fileDialogBrowserOptions(.includeHiddenFiles)
         .fileImporter(isPresented: $choosingKey, allowedContentTypes: [.item]) { result in
             guard case .success(let url) = result else { return }
@@ -505,7 +510,7 @@ public struct HostEditor: View {
         let errorDescription: String?
     }
 
-    static func detectedSerialPorts() -> [String] {
+    nonisolated static func detectedSerialPorts() -> [String] {
         ((try? FileManager.default.contentsOfDirectory(atPath: "/dev")) ?? [])
             .filter { $0.hasPrefix("cu.") }.sorted().map { "/dev/" + $0 }
     }

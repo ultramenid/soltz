@@ -97,9 +97,19 @@ enum KeychainRules {
         "\(type ?? "SSH Key") · \(date.formatted(date: .abbreviated, time: .omitted))"
     }
 
+    private static let dateLock = NSLock()
+    private nonisolated(unsafe) static let parseFormatter = ISO8601DateFormatter()
+    private nonisolated(unsafe) static let stampFormatter: ISO8601DateFormatter = {
+        let f = ISO8601DateFormatter()
+        f.formatOptions = [.withInternetDateTime, .withFractionalSeconds]
+        return f
+    }()
+
     /// Rust writes RFC 3339 with up to nanoseconds, JS with milliseconds; both parse.
     static func date(_ text: String) -> Date? {
-        ISO8601DateFormatter().date(from: text.replacing(/\.\d+/, with: ""))
+        dateLock.lock()
+        defer { dateLock.unlock() }
+        return parseFormatter.date(from: text.replacing(/\.\d+/, with: ""))
     }
 
     // MARK: Filtering and sorting
@@ -307,9 +317,9 @@ enum KeychainRules {
 
     /// RFC 3339 with milliseconds, like JS `toISOString`.
     static func timestamp(_ date: Date = .now) -> String {
-        let f = ISO8601DateFormatter()
-        f.formatOptions = [.withInternetDateTime, .withFractionalSeconds]
-        return f.string(from: date)
+        dateLock.lock()
+        defer { dateLock.unlock() }
+        return stampFormatter.string(from: date)
     }
 
     static func nonEmpty(_ text: String?) -> String? {

@@ -74,14 +74,16 @@ public func splitRatio(at point: CGPoint, in bounds: CGRect, direction: SplitDir
     return ((horizontal ? point.x - bounds.minX : point.y - bounds.minY) - gap / 2) / length
 }
 
-/// Renders the active split tab of `store`. `content` builds one pane's view for a session id.
+/// Renders the active split tab of `store`. `content` builds one pane's view for a session id; `hidden` is a pane
+/// that is in the window unseen, behind a maximized one or in another tab.
 public struct PaneTreeView<Content: View>: View {
     private let store: LayoutStore
     private let motion: Animation?
-    private let content: (String) -> Content
+    private let content: (String, Bool) -> Content
 
     /// `motion` fades a divider's grip in under the pointer; nil shows it at once.
-    public init(store: LayoutStore, motion: Animation? = nil, @ViewBuilder content: @escaping (_ sessionId: String) -> Content) {
+    public init(store: LayoutStore, motion: Animation? = nil,
+                @ViewBuilder content: @escaping (_ sessionId: String, _ hidden: Bool) -> Content) {
         self.store = store
         self.motion = motion
         self.content = content
@@ -90,18 +92,39 @@ public struct PaneTreeView<Content: View>: View {
     public var body: some View {
         GeometryReader { proxy in
             if let root = store.root {
-                let layout = PaneLayout(root, in: CGRect(origin: .zero, size: proxy.size), maximizedPaneId: store.maximizedPaneId)
+                let area = CGRect(origin: .zero, size: proxy.size)
+                let layout = PaneLayout(root, in: area, maximizedPaneId: store.maximizedPaneId)
+                // The other tabs' panes stay in the window, unseen at the places they have there, so changing tab
+                // is a fade. Built and taken down with each change, three panes held the main thread a tenth of a
+                // second each way. In the tabs' own order, whichever is shown: a pane keeps its place among the views.
+                // shortcut: every tab's panes stay; with dozens of tabs that is their memory. Keep the last few shown
+                // if it bites.
+                let panes: [PaneFrame] = {
+                    if store.splitTabs.count <= 1 { return layout.panes }
+                    let shown = Set(layout.panes.map(\.leaf.sessionId))
+                    let active = store.splitTabs.firstIndex { $0.id == store.activeSplitTabId } ?? store.splitTabs.endIndex
+                    let unseen = { (tabs: ArraySlice<SplitTab>) in
+                        tabs.flatMap { PaneLayout($0.root, in: area, maximizedPaneId: $0.maximizedPaneId).panes }
+                            .filter { !shown.contains($0.leaf.sessionId) }.map { PaneFrame(leaf: $0.leaf, frame: $0.frame, hidden: true) }
+                    }
+                    return unseen(store.splitTabs[..<active]) + layout.panes + unseen(store.splitTabs.dropFirst(active + 1))
+                }()
                 ZStack(alignment: .topLeading) {
-                    ForEach(layout.panes, id: \.leaf.sessionId) { pane in
-                        content(pane.leaf.sessionId)
+                    ForEach(panes, id: \.leaf.sessionId) { pane in
+                        content(pane.leaf.sessionId, pane.hidden)
                             .frame(width: pane.frame.width, height: pane.frame.height)
                             .opacity(pane.hidden ? 0 : 1)
                             .allowsHitTesting(!pane.hidden)
                             .accessibilityHidden(pane.hidden)
+                            .zIndex(pane.hidden ? 0 : 1)
                             .offset(x: pane.frame.minX, y: pane.frame.minY)
+                            .transition(PaneTransition())
                     }
                     ForEach(layout.dividers, id: \.splitId) { divider in
-                        PaneDivider(divider: divider, motion: motion) { store.setRatio(divider.splitId, $0) }
+                        PaneDivider(divider: divider, motion: motion) { ratio, live in
+                            store.setRatio(divider.splitId, ratio, live: live)
+                        }
+                        .zIndex(2)
                     }
                 }
                 .frame(width: proxy.size.width, height: proxy.size.height, alignment: .topLeading)
@@ -111,10 +134,21 @@ public struct PaneTreeView<Content: View>: View {
     }
 }
 
+/// Fades a newly inserted pane in smoothly, and hides a removed pane immediately (without an animated fade-out)
+/// so a pane moving into FloatingPanes never lingers as an empty glass ghost while its TerminalView reparents.
+private struct PaneTransition: Transition {
+    func body(content: Content, phase: TransitionPhase) -> some View {
+        content
+            .opacity(phase == .willAppear ? 0 : 1)
+            .opacity(phase == .didDisappear ? 0 : 1)
+            .animation(nil, value: phase == .didDisappear)
+    }
+}
+
 private struct PaneDivider: View {
     let divider: DividerFrame
     let motion: Animation?
-    let setRatio: (Double) -> Void
+    let setRatio: (Double, Bool) -> Void
     @ViewState private var hovering = false
     @GestureState private var dragging = false
 
@@ -139,17 +173,20 @@ private struct PaneDivider: View {
             DragGesture(minimumDistance: 1, coordinateSpace: .named(paneTreeSpace))
                 .updating($dragging) { _, dragging, _ in dragging = true }
                 .onChanged { drag in
-                    setRatio(splitRatio(at: drag.location, in: divider.bounds, direction: divider.direction))
+                    setRatio(splitRatio(at: drag.location, in: divider.bounds, direction: divider.direction), true)
+                }
+                .onEnded { drag in
+                    setRatio(splitRatio(at: drag.location, in: divider.bounds, direction: divider.direction), false)
                 }
         )
-        .onTapGesture(count: 2) { setRatio(0.5) }
+        .onTapGesture(count: 2) { withAnimation(motion) { setRatio(0.5, false) } }
         .accessibilityElement()
         .accessibilityLabel("Pane divider")
         .accessibilityValue("\(Int((divider.ratio * 100).rounded())) percent")
         .accessibilityAdjustableAction { direction in
             switch direction {
-            case .increment: setRatio(divider.ratio + 0.05)
-            case .decrement: setRatio(divider.ratio - 0.05)
+            case .increment: setRatio(divider.ratio + 0.05, false)
+            case .decrement: setRatio(divider.ratio - 0.05, false)
             default: break
             }
         }

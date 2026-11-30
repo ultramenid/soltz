@@ -31,6 +31,7 @@ final class TerminalSession {
     struct Link {
         var session: Session?
         var size: (cols: UInt16, rows: UInt16)?
+        var lastSentSize: (cols: UInt16, rows: UInt16)?
     }
 
     /// What the layout names it by; a launch reopens it under the id it had (`Workspace.reopen`).
@@ -39,6 +40,23 @@ final class TerminalSession {
     /// Keystrokes and terminal replies, for the workspace to route.
     @ObservationIgnored let input: AsyncStream<Data>
     var title: String
+    /// An agent in the shell, by the mark it puts before its title (`titled`): a spinner's frame while it works, `✳`
+    /// while it waits to be told. The mark is not in `title`; `AgentMark` draws it. It is asking when it called for
+    /// the user (`SoltzTerminalModel.onAttention`) and the user has not come to its pane since.
+    var agent: Agent? { asks && marked != nil ? .asking : marked }
+    enum Agent: String { case working, waiting, asking }
+    private var marked: Agent?
+    private var asks = false
+    /// The agent stopped working, and the terminal's program called for the user (`SoltzTerminalModel.onCall`): what
+    /// the user is notified of (`Workspace.watchAgent`).
+    @ObservationIgnored var onStopped: (() -> Void)?
+    @ObservationIgnored var onCall: ((String?) -> Void)?
+    /// Its pane got the keys: the user has come to it.
+    @ObservationIgnored var onSeen: (() -> Void)?
+    /// It called since it last set to work: what it said then is not followed by a notice that it only stopped.
+    @ObservationIgnored private(set) var called = false
+    /// What the user named it in the sidebar (`Workspace.rename`); nil is called by `title`, which its shell sets.
+    var name: String?
     /// The shell exited or the connection dropped (or never opened).
     private(set) var ended = false
     /// Ended by the transport rather than by the shell exiting: an SSH session offers Reconnect.
@@ -108,8 +126,53 @@ final class TerminalSession {
                 outbox.yield(.resize(cols: cols, rows: rows))
             }
         )
-        terminal.onTitleChange = { [weak self] in self?.title = $0 }
-        terminal.onWorkingDirectoryChange = { [weak self] in if self?.args == nil { self?.cwd = $0 } }
+        terminal.onTitleChange = { [weak self] in self?.titled($0) }
+        terminal.onAttention = { [weak self] next in
+            guard let self else { return }
+            if self.asks != next, !next || self.marked != nil { self.asks = next }
+            if !next { self.onSeen?() }
+        }
+        terminal.onCall = { [weak self] in self?.call($0) }
+        terminal.onWorkingDirectoryChange = { [weak self] next in
+            guard let self, self.args == nil, self.cwd != next else { return }
+            self.cwd = next
+        }
+    }
+
+    /// What the terminal's program calls it. Each frame of an agent's spinner is a new title: only what changed is
+    /// written, so the rows showing it are drawn again when the agent starts or stops, not every frame.
+    func titled(_ raw: String) {
+        var (agent, name) = (Agent?.none, raw)
+        if let mark = raw.unicodeScalars.first, raw.dropFirst().first == " " {
+            switch mark.value {
+            case 0x25D0...0x25D3, 0x2800...0x28FF: agent = .working // ◐◓◑◒, braille
+            case 0x2733: agent = .waiting // ✳
+            default: break
+            }
+            if agent != nil { name = String(raw.dropFirst(2)) }
+        }
+        if marked != agent {
+            let stopped = marked == .working
+            marked = agent
+            if agent == .working { called = false }
+            if stopped { onStopped?() }
+        }
+        if title != name { title = name }
+    }
+
+    /// The terminal's program called for the user: its bell (nil), or a notification and what it says.
+    func call(_ said: String?) {
+        called = true
+        onCall?(said)
+    }
+
+    /// The folder a shell's own title ends in, `user@host:~/a/b`: `b`. Nil for any other title: an agent's, a
+    /// program's, one the user's prompt makes up.
+    var titleFolder: String? {
+        guard let colon = title.firstIndex(of: ":"), title[..<colon].contains("@"), !title[..<colon].contains(" ") else { return nil }
+        let path = title[title.index(after: colon)...].trimmingCharacters(in: .whitespaces)
+        guard path.hasPrefix("~") || path.hasPrefix("/") else { return nil }
+        return path.split(separator: "/").last.map(String.init) ?? path
     }
 
     /// The core session's id (`ssh_connect`'s `sessionId`).
@@ -121,18 +184,31 @@ final class TerminalSession {
     /// The terminal's grid, once it has been laid out.
     var size: (cols: UInt16, rows: UInt16)? { link.withLock { $0.size } }
 
+    /// What is in front in a local shell's terminal: an agent, an editor, else the shell. Nil for an SSH session, whose
+    /// programs are the host's, and before the shell is open.
+    var front: Front? {
+        guard args == nil else { return nil }
+        return link.withLock { $0.session }?.foreground().flatMap { Front(pid: pid_t($0)) }
+    }
+
     /// Takes the opened core session and starts writing to it. One that arrives after `close()` is closed at once.
     func attach(_ session: Session) {
         guard !isClosed else {
             Task { try? await session.close() }
             return
         }
-        link.withLock { $0.session = session }
-        isAttached = true
+        let displaced = link.withLock { state -> Session? in
+            let previous = state.session
+            state.session = session
+            state.lastSentSize = nil
+            return previous
+        }
+        if let displaced { Task { try? await displaced.close() } }
+        if !isAttached { isAttached = true }
         everConnected = true
-        ended = false
-        dropped = false
-        step = nil
+        if ended { ended = false }
+        if dropped { dropped = false }
+        if step != nil { step = nil }
         failure = nil
         guard !draining else { return }
         draining = true
@@ -143,8 +219,14 @@ final class TerminalSession {
                 switch op {
                 case .data(let data): try? await session.write(data: data)
                 case .resize(let cols, let rows):
-                    // A size the terminal has already left is not worth a round trip: the newest one follows.
-                    guard link.withLock({ $0.size.map { $0 == (cols, rows) } ?? true }) else { continue }
+                    // A size the terminal has already left, or already sent to this session, is not worth a round trip.
+                    let shouldSend = link.withLock { state -> Bool in
+                        guard state.size.map({ $0 == (cols, rows) }) ?? true else { return false }
+                        if let last = state.lastSentSize, last == (cols, rows) { return false }
+                        state.lastSentSize = (cols, rows)
+                        return true
+                    }
+                    guard shouldSend else { continue }
                     try? await session.resize(cols: cols, rows: rows)
                 }
             }
@@ -153,13 +235,16 @@ final class TerminalSession {
 
     /// Before a Reconnect: back to connecting, handing back the dropped core session to disconnect.
     func restart() -> Session? {
-        ended = false
-        dropped = false
-        isAttached = false
+        if ended { ended = false }
+        if dropped { dropped = false }
+        if isAttached { isAttached = false }
         failure = nil
-        muxMode = nil
+        if muxMode != nil { muxMode = nil }
         return link.withLock { link in
-            defer { link.session = nil }
+            defer {
+                link.session = nil
+                link.lastSentSize = nil
+            }
             return link.session
         }
     }
@@ -184,9 +269,9 @@ final class TerminalSession {
 
     /// The shell or connection ended by itself (or never opened); `dropped` when the transport did.
     func end(dropped: Bool = true) {
-        ended = true
-        self.dropped = dropped
-        step = nil
+        if !ended { ended = true }
+        if self.dropped != dropped { self.dropped = dropped }
+        if step != nil { step = nil }
     }
 
     /// Ends the core session (its sink then gets no `closed`) and both streams, and cancels a connect in flight.
@@ -201,8 +286,12 @@ final class TerminalSession {
         connectTask?.cancel()
         outbox.finish()
         typed.finish()
+        terminal.close()
         let session = link.withLock { link in
-            defer { link.session = nil }
+            defer {
+                link.session = nil
+                link.lastSentSize = nil
+            }
             return link.session
         }
         let live = args != nil && !ended
@@ -219,6 +308,9 @@ final class TerminalSession {
     }
 
     /// Screen and scrollback as trimmed lines.
+    /// The terminal's grid, once it has been laid out.
+    var grid: (cols: UInt16, rows: UInt16)? { link.withLock { $0.size } }
+
     var screenLines: [String] {
         (terminal.readScreenText() ?? "").split(separator: "\n").map { $0.trimmingCharacters(in: .whitespaces) }
     }
@@ -229,19 +321,41 @@ final class TerminalSession {
 
     fileprivate func handle(_ name: String, _ payload: String) {
         switch name {
-        case "ssh-step": step = Self.decode(SshStep.self, payload)?.step
-        case "ssh-host-key-conflict": conflict = Self.decode(HostKeyConflict.self, payload)
-        case "ssh-cwd": cwd = Self.decode(String.self, payload) ?? cwd
-        case "ssh-mux-mode": muxMode = Self.decode(MuxMode.self, payload).map { $0.tmux ? "tmux" : "screen" }
+        case "ssh-step":
+            let next = Self.decode(SshStep.self, payload)?.step
+            if step != next { step = next }
+        case "ssh-host-key-conflict":
+            let next = Self.decode(HostKeyConflict.self, payload)
+            if conflict != next { conflict = next }
+        case "ssh-cwd":
+            if let next = Self.decode(String.self, payload), cwd != next { cwd = next }
+        case "ssh-mux-mode":
+            let next = Self.decode(MuxMode.self, payload).map { $0.tmux ? "tmux" : "screen" }
+            if muxMode != next { muxMode = next }
         default: break
         }
     }
 
+    private nonisolated static let snakeDecoder = LockedSnakeDecoder()
+
     /// An event payload; the core writes its fields in snake case.
     nonisolated static func decode<T: Decodable>(_ type: T.Type, _ payload: String) -> T? {
-        let decoder = JSONDecoder()
-        decoder.keyDecodingStrategy = .convertFromSnakeCase
-        return try? decoder.decode(type, from: Data(payload.utf8))
+        snakeDecoder.decode(type, from: Data(payload.utf8))
+    }
+}
+
+private final class LockedSnakeDecoder: @unchecked Sendable {
+    private let lock = NSLock()
+    private let decoder: JSONDecoder = {
+        let d = JSONDecoder()
+        d.keyDecodingStrategy = .convertFromSnakeCase
+        return d
+    }()
+
+    func decode<T: Decodable>(_ type: T.Type, from data: Data) -> T? {
+        lock.lock()
+        defer { lock.unlock() }
+        return try? decoder.decode(type, from: data)
     }
 }
 
@@ -268,7 +382,7 @@ struct HostKeyConflict: Decodable, Equatable {
 
 /// Called by the core on its own threads.
 private final class Sink: SessionSink {
-    let terminal: SoltzTerminalModel
+    weak let terminal: SoltzTerminalModel?
     weak let owner: TerminalSession?
 
     init(terminal: SoltzTerminalModel, owner: TerminalSession) {
@@ -276,7 +390,9 @@ private final class Sink: SessionSink {
         self.owner = owner
     }
 
-    func output(data: Data) { terminal.feed(data) }
+    func output(data: Data) {
+        terminal?.feed(data)
+    }
 
     func closed(cleanExit: Bool) {
         Task { @MainActor [owner] in owner?.closed(cleanExit: cleanExit) }

@@ -296,11 +296,11 @@ extension Workspace {
     func split(_ placement: Placement) { duplicate(activeSession, placement) }
 
     /// Another session like `source`, upstream's "Duplicate in split" (src/services/duplicateSession.ts:46): a second
-    /// connection to the same host, in the session's directory; for a local shell, or none, a local shell. It shows
+    /// connection to the same host, in the session's directory; for a local shell, or none, a local shell, in its. It shows
     /// what `source` shows, its terminal or its files, unless `files` says which.
     /// With `joining` it is no new session but that one, live on the host already (`forAttaching`).
     func duplicate(_ source: TerminalSession?, _ placement: Placement, files: Bool? = nil, joining: LiveSession? = nil) {
-        guard let source, source.args != nil else { return newLocalTerminal(placement) }
+        guard let source, source.args != nil else { return newLocalTerminal(placement, in: source?.front?.folder ?? source?.cwd) }
         // The host's login and its way in (proxy, jump hosts, knock) are read again. A session whose saved host was
         // deleted since has neither left (`connectSsh` wiped them): it is refused rather than dialled directly.
         var args: JSONObject
@@ -367,13 +367,23 @@ extension Workspace {
     /// Asks the host of `key`, or every host with a session, what is live on it: after a connect, after a close,
     /// and when the app comes to the front. A host with no connection left lists nothing; one that does not answer
     /// keeps what it listed.
-    func refreshLive(_ key: String? = nil) {
+    func refreshLive(_ key: String? = nil, ifStale cooldown: Duration? = nil) {
+        let now = ContinuousClock.now
         for key in key.map({ [$0] }) ?? Array(Set(sessions.values.compactMap(liveKey)).union(live.keys)) {
             guard let via = connectedSession(of: key)?.coreSession else {
-                live[key] = nil
+                if live[key] != nil { live[key] = nil }
+                lastLiveRefresh[key] = nil
                 continue
             }
-            Task { if let found = try? await via.liveSessions() { live[key] = found } }
+            if let cooldown, let last = lastLiveRefresh[key], now - last < cooldown { continue }
+            guard liveRefreshInFlight.insert(key).inserted else { continue }
+            lastLiveRefresh[key] = now
+            Task { [weak self] in
+                defer { self?.liveRefreshInFlight.remove(key) }
+                if let found = try? await via.liveSessions(), let self, self.live[key] != found {
+                    self.live[key] = found
+                }
+            }
         }
     }
 

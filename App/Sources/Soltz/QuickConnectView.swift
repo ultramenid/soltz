@@ -47,6 +47,9 @@ struct QuickConnectView: View {
                 }
             }
             .formStyle(.grouped)
+            .scrollContentBackground(.hidden)
+            .scrollDisabled(true)
+            .fixedSize(horizontal: false, vertical: true)
             .disabled(pending != nil)
 
             HStack {
@@ -67,6 +70,7 @@ struct QuickConnectView: View {
             .padding(.bottom, 16)
         }
         .frame(width: Theme.sheetWidth + 40)
+        .animation(Theme.motion, value: form.useKey)
         .fileImporter(isPresented: $choosingKey, allowedContentTypes: [.item]) { result in
             if case .success(let url) = result { form.keyFile = url }
         }
@@ -103,8 +107,8 @@ struct QuickConnectView: View {
                 let args = try workspace.connectArgs(for: form.target(), login: form.login(key: key))
                 try await workspace.connectSsh(session, form.files ? Workspace.forFiles(args) : args)
                 guard pending === session else { return }
-                workspace.add(session)
                 dismiss()
+                workspace.add(session)
                 await workspace.connected(session)
             } catch {
                 session.close()

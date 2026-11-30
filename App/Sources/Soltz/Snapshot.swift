@@ -120,6 +120,10 @@ enum Snapshot {
             try? await Task.sleep(for: .milliseconds(600))
             workspace.showingSettings = true
             await save("settings", window, wait: 1.2)
+            // With agents let in: the card at its tallest.
+            UserDefaults.standard.set(true, forKey: SettingsKey.agents)
+            await save("settings-agents", window)
+            UserDefaults.standard.set(false, forKey: SettingsKey.agents)
             workspace.showingSettings = false
             await workspace.perform("seed") { try await workspace.delete(bastion) }
             try? await Task.sleep(for: .milliseconds(600))
@@ -132,19 +136,21 @@ enum Snapshot {
             guard let session = workspace.activeSession else { return }
             stands.append(session)
             session.hostID = web
-            session.title = title
+            session.titled(title)
             session.sink.event(name: "ssh-cwd", payloadJson: "\"\(cwd)\"")
             _ = await wait { session.isAttached }
             session.send(Data("PS1=''; clear; printf '\(text)'\n".utf8))
         }
-        await stand("Logs", "/var/log/nginx", "deploy@prod-web-01 $ tail -f error.log\\n10:43:40 ERROR connect() failed while connecting to upstream\\n10:43:44 [info] upstream app-2:3000 healthy\\n", .tab)
+        let logText = "deploy@prod-web-01 $ tail -f error.log\\n10:43:40 ERROR connect() failed while connecting to upstream\\n10:43:44 [info] upstream app-2:3000 healthy\\n"
+        await stand("Logs", "/var/log/nginx", logText, .tab)
         let logs = stands.first
-        await stand("Docker", "~/app", "deploy@prod-web-01 $ docker ps\\napp-1   Up 3 days\\nredis   Up 41 days\\n", .right)
+        await stand("◐ Rebuild the app image", "~/app", "deploy@prod-web-01 $ docker ps\\napp-1   Up 3 days\\nredis   Up 41 days\\n", .right)
         if let logs { workspace.activatePane(of: logs.id) }
-        await stand("Shell", "~", "deploy@prod-web-01 $ uptime\\n10:44 up 41 days, load average: 0.42\\n", .below)
+        await stand("◐ Tune the upstream timeouts", "~", "deploy@prod-web-01 $ uptime\\n10:44 up 41 days, load average: 0.42\\n\\033[2mdimmed: cooked for 15s\\033[0m\\n\\033[90mgrey: searched for 1 pattern\\033[0m\\n\\033[38;5;238mgrey 238\\033[0m \\033[38;5;252mgrey 252\\033[0m\\n", .below)
         let first = workspace.layout.activeSplitTabId
-        await stand("shell", "~", "deploy@prod-web-01 $ \\n", .tab)
+        await stand("✳ Review the deploy script", "~", "deploy@prod-web-01 $ \\n", .tab)
         if let first { workspace.layout.renameSplitTab(first, "deploy") }
+        if stands.count > 1 { stands[1].sink.output(data: Data([7])) } // its agent asks, in a pane without the keys
         // The active pane reads as a connected persistent session in the bottom bar.
         if let logs {
             logs.args = ["sessionId": "snapshot-logs", "connectionId": .string(web), "persist": true]
@@ -158,6 +164,15 @@ enum Snapshot {
         workspace.live[web] = [LiveSession(sessionId: "soltz-elsewhere", clients: 1, created: UInt64(Date.now.timeIntervalSince1970) - 7200,
                                            cwd: "/srv/releases")]
         await save("workspace", window, wait: 1.5)
+        // A host closed over the session that has the keys: the pill is on the host, not on the first row.
+        UserDefaults.standard.set(web, forKey: "homeCollapsedGroups")
+        await save("host-closed", window)
+        UserDefaults.standard.removeObject(forKey: "homeCollapsedGroups")
+        try? await Task.sleep(for: .milliseconds(400))
+        // A session's row while it is named.
+        workspace.renaming = logs?.id
+        await save("session-renaming", window)
+        workspace.renaming = nil
         // The same in light: the terminals' palette and the cards follow the app's appearance together.
         NSApp.appearance = NSAppearance(named: .aqua)
         await save("workspace-light", window)
@@ -198,7 +213,22 @@ enum Snapshot {
         await save("login", window, wait: 1.2)
         workspace.connectForm = nil
         try? await Task.sleep(for: .milliseconds(600))
+        // How the main thread keeps up with the app's motion, with the terminals quiet and then with one printing.
+        for printing in [false, true] {
+            if printing { logs?.send(Data("while :; do date; sleep 0.02; done\n".utf8)) }
+            let note = printing ? " while a terminal prints" : ""
+            await pace("a pane maximizing\(note)") { workspace.toggleMaximize() }
+            await pace("a pane restored\(note)") { workspace.toggleMaximize() }
+            await pace("another tab\(note)") { workspace.selectTab(offset: 1) }
+            await pace("the tab before\(note)") { workspace.selectTab(offset: -1) }
+            await pace("a card opening\(note)") { workspace.newHost = NewHostForm() }
+            await pace("a card closing\(note)") { workspace.newHost = nil }
+            if printing { logs?.send(Data("\u{3}clear; printf '\(logText)'\n".utf8)) } // as it stood, for the films after
+        }
         await film("pane-maximizing", window) { workspace.toggleMaximize() }
+        await film("sidebar-hiding", window) { workspace.setSidebar(hidden: true) }
+        await save("sidebar-hidden", window)
+        workspace.setSidebar(hidden: false)
         workspace.toggleMaximize()
         // A floating pane: it leaves the split for a card over the panel's corner; minimized, a capsule there.
         if let pane = workspace.activeSession {
@@ -265,6 +295,20 @@ enum Snapshot {
         for _ in 0..<3 { workspace.newLocalTerminal(.right) }
         if let last = workspace.tabs.dropLast().last { workspace.activate(last.id) }
         await save("panes-many", window, wait: 1.5)
+
+        // 7. More tabs than fit: shells called by their folders, titles shortened, the strip fading where it scrolls.
+        for folder in ["cms-lakuna", "frontend-lakuna-new", "api-lakuna", "infrastructure", "design-tokens", "docs", "mobile", "billing-service"] {
+            workspace.newLocalTerminal()
+            workspace.activeSession?.titled("me@this-mac:~/Documents/Development/\(folder)")
+        }
+        workspace.activeSession?.titled("◐ Editable session titles and MCP")
+        await save("tabs-few-fit", window)
+        for folder in ["checkout", "search", "notifications", "reports", "auth"] {
+            workspace.newLocalTerminal()
+            workspace.activeSession?.titled("me@this-mac:~/Documents/Development/\(folder)")
+        }
+        if let middle = workspace.tabs.dropLast(6).last { workspace.activate(middle.id) }
+        await save("tabs-many", window, wait: 1)
 
         stands.forEach { $0.args = nil } // they close as the local shells they are
         workspace.closeAll()
@@ -439,6 +483,25 @@ enum Snapshot {
             context.draw(image, in: CGRect(x: (i % columns) * width, y: (rows - 1 - i / columns) * height, width: width, height: height))
         }
         if let sheet = context.makeImage() { write(name, sheet) }
+    }
+
+    /// How the main thread kept up with a transition: each pass of its run loop in the half second after `change`. A
+    /// pass longer than a frame of the display is a frame the motion did not get.
+    private static func pace(_ name: String, change: () -> Void) async {
+        let frame = 1000 / Double(NSScreen.main?.maximumFramesPerSecond ?? 60)
+        var began = CFAbsoluteTimeGetCurrent(), passes: [Double] = []
+        let stages = CFRunLoopActivity.afterWaiting.rawValue | CFRunLoopActivity.beforeWaiting.rawValue
+        let observer = CFRunLoopObserverCreateWithHandler(nil, stages, true, 0) { _, stage in
+            if stage == .afterWaiting { began = CFAbsoluteTimeGetCurrent() } else { passes.append((CFAbsoluteTimeGetCurrent() - began) * 1000) }
+        }
+        CFRunLoopAddObserver(CFRunLoopGetMain(), observer, .commonModes)
+        change()
+        try? await Task.sleep(for: .milliseconds(500))
+        CFRunLoopRemoveObserver(CFRunLoopGetMain(), observer, .commonModes)
+        // In the order they came, the ones that did any work: a slow start reads apart from frames that are all slow.
+        let work = passes.filter { $0 >= 1 }.prefix(24).map { String(Int($0.rounded())) }.joined(separator: " ")
+        print("[INFO] pace of \(name): \(passes.count { $0 > frame }) passes over a frame (\(String(format: "%.1f", frame)) ms), "
+            + "busy \(Int(passes.reduce(0, +))) of 500 ms; in order, ms: \(work)")
     }
 
     private static func write(_ name: String, _ image: CGImage) {

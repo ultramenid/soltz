@@ -174,9 +174,14 @@ enum FileRules {
 
     // MARK: Formatting
 
+    private static let defaultByteStyle = ByteCountFormatStyle(style: .file)
+
     /// The system file-size style (decimal units, as Finder shows them) rather than upstream's binary `formatSize`.
     static func size(_ bytes: UInt64, locale: Locale = .autoupdatingCurrent) -> String {
-        Int64(clamping: bytes).formatted(.byteCount(style: .file).locale(locale))
+        if locale == .autoupdatingCurrent {
+            return defaultByteStyle.format(Int64(clamping: bytes))
+        }
+        return Int64(clamping: bytes).formatted(.byteCount(style: .file).locale(locale))
     }
 
     /// Short relative dates: "Today 10:42", "Yesterday", month and day this year, the year only before it.
@@ -193,12 +198,21 @@ enum FileRules {
 
     /// `ls -l` mode string, special bits as s/S and t/T.
     static func symbolic(_ mode: UInt32) -> String {
-        let bits = PermissionBits.tri([mode])
-        let triad = { (i: Int, lower: Character, upper: Character) -> String in
-            let x: Character = bits[9 + i] == true ? (bits[i * 3 + 2] == true ? lower : upper) : (bits[i * 3 + 2] == true ? "x" : "-")
-            return String([bits[i * 3] == true ? "r" : "-", bits[i * 3 + 1] == true ? "w" : "-", x])
+        @inline(__always)
+        func triad(_ shift: UInt32, _ specialMask: UInt32, _ lower: UInt8, _ upper: UInt8, into out: inout [UInt8]) {
+            let bits = (mode >> shift) & 0o7
+            out.append((bits & 4) != 0 ? 0x72 : 0x2D) // r / -
+            out.append((bits & 2) != 0 ? 0x77 : 0x2D) // w / -
+            let exec = (bits & 1) != 0
+            let special = (mode & specialMask) != 0
+            out.append(special ? (exec ? lower : upper) : (exec ? 0x78 : 0x2D)) // s/S/t/T/x/-
         }
-        return triad(0, "s", "S") + triad(1, "s", "S") + triad(2, "t", "T")
+        var bytes: [UInt8] = []
+        bytes.reserveCapacity(9)
+        triad(6, 0o4000, 0x73, 0x53, into: &bytes)
+        triad(3, 0o2000, 0x73, 0x53, into: &bytes)
+        triad(0, 0o1000, 0x74, 0x54, into: &bytes)
+        return String(decoding: bytes, as: UTF8.self)
     }
 
     /// Upstream `formatTransferProgress`: "transferred of total · speed/s · eta", unknown parts left out; a unit
@@ -283,12 +297,14 @@ enum PermissionBits {
 
 /// A pane's Back and Forward, as a browser keeps them: moving somewhere new forgets what was ahead.
 struct PathHistory {
+    private static let maxEntries = 100
     private(set) var back: [String] = []
     private(set) var forward: [String] = []
 
     /// The pane left `path` for a folder the user picked.
     mutating func moved(from path: String) {
         back.append(path)
+        if back.count > Self.maxEntries { back.removeFirst(back.count - Self.maxEntries) }
         forward = []
     }
 

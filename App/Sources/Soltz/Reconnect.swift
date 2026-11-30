@@ -117,6 +117,11 @@ final class Waker {
         return sleeper.isCancelled
     }
 
+    /// Waits until `wake()` or task cancellation (used while offline so no retry timer wakes up).
+    func sleepUntilWoken() async -> Bool {
+        await sleep(.seconds(86_400))
+    }
+
     /// Whether a wait was cut short.
     @discardableResult
     func wake() -> Bool {
@@ -154,7 +159,14 @@ extension Workspace {
         session.connectTask = Task {
             var old = dropped
             let outcome = await Backoff.run(
-                sleep: { await session.waker.sleep($0) }, online: { online(for: session) }, setWait: { session.reconnectWait = $0 },
+                sleep: { delay in
+                    if !online(for: session), session.reconnectWait == .offline {
+                        return await session.waker.sleepUntilWoken()
+                    }
+                    return await session.waker.sleep(delay)
+                },
+                online: { online(for: session) },
+                setWait: { if session.reconnectWait != $0 { session.reconnectWait = $0 } },
                 attempt: {
                     defer { old = nil }
                     do { try await reconnectAttempt(session, disconnecting: old) } catch { return error }
@@ -183,6 +195,7 @@ extension Workspace {
             session.waker.wake()
             return
         }
+        session.connectTask?.cancel()
         let old = session.restart()
         let first = !session.everConnected
         session.connectTask = Task {
@@ -243,17 +256,20 @@ extension Workspace {
         monitor.start(queue: .main)
         pathMonitor = monitor
         // Left or quit: the tabs are written down for the next launch.
-        for left in [NSApplication.didResignActiveNotification, NSApplication.willTerminateNotification] {
-            NotificationCenter.default.addObserver(forName: left, object: nil, queue: .main) { [weak self] _ in
-                MainActor.assumeIsolated { self?.saveWorkspace() }
-            }
+        let resignObserver = NotificationCenter.default.addObserver(forName: NSApplication.didResignActiveNotification, object: nil, queue: .main) { [weak self] _ in
+            MainActor.assumeIsolated { self?.saveWorkspaceAsync() }
         }
-        NotificationCenter.default.addObserver(forName: NSApplication.didBecomeActiveNotification, object: nil, queue: .main) { [weak self] _ in
+        let terminateObserver = NotificationCenter.default.addObserver(forName: NSApplication.willTerminateNotification, object: nil, queue: .main) { [weak self] _ in
+            MainActor.assumeIsolated { self?.saveWorkspace() }
+        }
+        let activeObserver = NotificationCenter.default.addObserver(forName: NSApplication.didBecomeActiveNotification, object: nil, queue: .main) { [weak self] _ in
             MainActor.assumeIsolated {
                 self?.wakeAllBackoffs()
-                self?.refreshLive() // sitting down at this Mac: what the other one left open
+                self?.settleNotices()
+                self?.refreshLive(ifStale: .seconds(10)) // sitting down at this Mac: what the other one left open
             }
         }
+        notificationObservers = [resignObserver, terminateObserver, activeObserver]
     }
 
     /// A path update: any usable one after the first is upstream's `online` or `network-changed` (a new address).

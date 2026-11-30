@@ -7,7 +7,17 @@ Swift packages in `Packages/`.
 
 - **Sidebar** (`HomeView`): a tree. Groups are folders of hosts; each host holds its open tabs as a folder holds
   files (`Workspace.sessionRows(of:)`): one row a tab, and a tab of several panes shows its icon as a stack of
-  cards (`Theme.stackMost`). Both close and open from their chevron.
+  cards (`Theme.stackMost`). Both close and open from their chevron, and from a click on their row; a host's row
+  shows its tab as well. A host's chevron lies over its row, not in it (`HostRowView`): in the row a click on it
+  would be the row's too, and close what it opened. A closed host stands for the session in it that has the keys:
+  the pill is on its row (`mark`), and that session stays the selection though it is among no rows.
+  A row has one tap gesture, and tells a second click by the event's count (`NSApp.currentEvent?.clickCount`): no
+  `onTapGesture(count: 2)` beside it. A host's second click opens a new tab on it, a session's names it.
+- **The sidebar hides** (`Workspace.sidebarHidden`, `setSidebar`): the button before the window's title, View › Hide
+  Sidebar (⌘B), or two fingers swept to the left in the window's left half, over the sidebar or the panes beside
+  it, and to the right there to bring it back (`sweep`, `Theme.sidebarSweep`; a scroll monitor beside the key
+  monitor; not over the tabs, which scroll sideways themselves). Hidden, it is still in the window, off its left edge, so it comes back as it
+  was left; the panes have its place.
 - **Main panel**: the panes of the tab on screen (`Workspace.shown` is its host; none shows a hint), and under them
   the one strip of tabs, every host's together. Tabs change places by dragging; a closed tab's neighbour shows.
 - **A session shows its terminal or its host's files** (`TerminalSession.showsFiles`, `FilesPane`): Files is a kind of
@@ -29,8 +39,18 @@ Swift packages in `Packages/`.
   are what the next launch reopens.
 - **A launch reopens the tabs of last time** (`Workspace.saved`, `reopen`; `workspace.json` in the data folder,
   written when the app is left and when it quits, no secret in it): each pane where it was, a terminal attached to
-  the session it was (its tab goes if that has ended), a files pane on its folder, a local shell new. A Quick
-  Connect pane is not reopened: its login is in no vault.
+  the session it was (its tab goes if that has ended), a files pane on its folder, a local shell new in the folder it was
+  in. One that had an agent in front is typed what starts that agent where it left off (`Front.resumes`, by the
+  agent's name: the file names the agent, never a command; Settings' "Reopen Agents", `SettingsKey.resume`, turns it
+  off). Where the agent has ids, the pane comes back to the conversation it had, not the folder's latest
+  (`Front.conversation`, `Front.resume`: Claude Code's `~/.claude/sessions/<pid>.json`, typed as `claude --resume`
+  and the id; Antigravity's `presence/<id>.lock` that its process holds open, typed as `agy --conversation` and the
+  id. Only a UUID's own letters are ever typed of an id). An Antigravity started with
+  `--dangerously-skip-permissions` comes back with it (`Front.unasked`, a yes or no in the file); one started
+  without never gets it. The folder and the agent are the system's word for the process in front in the pane's terminal
+  (`Session.foreground` in the core, `Front`, `TerminalSession.front`), not the shell's: a shell tells where it is
+  only at a prompt, so under `cd there && agent` the terminal still has the folder of before. A Quick Connect pane is
+  not reopened: its login is in no vault.
 - **The device typed on has the session at its own size** (`take_size_command`, `resize-window`): on attaching, on
   a resize, and on the first key after three seconds without one. Other devices on that session mirror it. Check
   such a change against a real tmux: `window-size latest` does nothing for control clients, and tmux prints a tab
@@ -52,6 +72,32 @@ Swift packages in `Packages/`.
   SwiftUI `Menu` cannot be opened by code). A text field keeps ⇧⌘ with an arrow for its selection (`handleKey`).
 - **When a drag does nothing, read what it did**: `log show --last 10m --predicate 'subsystem == "app.soltz"'`
   (`Workspace.drags`: kinds and outcomes, no names).
+- **A new pane or tab opens in the folder of the one it was opened from**: an SSH session by `initialCwd`, a local
+  shell by `openLocalShell`'s `cwd` (`Workspace.duplicate`, `newLocalTerminal(_:in:)`), which is where the process in
+  front in the pane is (`TerminalSession.front`).
+- **An agent in a shell shows as a mark, not as the glyph in its title** (`TerminalSession.titled`, `agent`,
+  `AgentMark`): a spinner's frame before the title is working, `✳` waiting; the terminal's bell or notification in a
+  pane without the keys is asking, until that pane has them (`SoltzTerminalModel.onAttention`). On the pane's header,
+  its tab and its sidebar row.
+- **The user is notified of an agent that stops or calls** (`Notices.swift`, `Workspace.watchAgent`, `notice`): the
+  system's notification when its title's mark leaves working and stays off it for `noticeSettle`, and at once for
+  its bell or a notification of its own (OSC 9, OSC 777: `SoltzTerminalModel.onCall`, with what it says), unless the
+  app is in front with the keys in that pane. A pane has one at a time, by its session's id; a click shows the pane.
+  The Dock icon's badge is how many panes the user was told of and has not come to since (`Workspace.noticed`,
+  `settleNotices`): a pane leaves the count when it gets the keys with the app in front, when its notification is
+  clicked, or when it closes.
+  A shell's bell with no agent in it (no mark, none in front) is none. No test run asks to notify
+  (`Workspace.notify` is nil there, and a test's own).
+- **A session has the name the user gives it** (`TerminalSession.name`, `Workspace.rename`, `label(of:)`): a double
+  click on its sidebar row, or Rename in the row's menu, turns the title into a field (`Workspace.renaming`). The
+  name is this Mac's (`workspace.json`), shown on the row, the tab and the pane; a blank one gives the session back
+  the title its shell sets.
+- **A shell's own title is called by its folder** (`TerminalSession.titleFolder`, `Workspace.label(of:)`):
+  `user@host:~/a/b` is `b` on the row, the tab and the pane; a remote one's tab has its host before it, as a files
+  tab has. Any other title is shown as it is.
+- **Tabs that do not fit the strip shorten their titles first** (`Theme.tabTitle`, `tabTitleShort`; the tab shown
+  keeps its full title), then scroll, fading at an end tabs are hidden beyond (`BottomBar.hidden`, `Theme.tabFade`).
+  The strip has the bar's width before the empty end has it (`layoutPriority`).
 - **A floated pane** (`Workspace.float`, `floating`, `FloatingPanes`) is out of its tab, in a small card over the
   corner of the main panel whatever tab is on screen, its session live and still listed under its host. Its button,
   or its header dragged onto a pane or the strip, brings it back. **Minimized** (`setMinimized`), the card is a
@@ -97,9 +143,31 @@ Rules:
 - **Motion**: one spring, `Theme.motion` (settles quickly, no bounce), and one entrance, `Theme.arrival` (fade from
   just under size). Pages, panes, cards, tabs and selection use them; no other durations or curves. Never animate
   something that follows the pointer (divider drags). `Theme.motion` is nil under Reduce Motion and in test runs.
+- **Motion must not cost the main thread a frame.** SwiftUI steps an animation on the main thread, so what it has
+  to do per frame is kept to moving and fading layers:
+  - What holds a terminal or a file list arrives by fading only (`Theme.paneArrival`): a scale gave the AppKit view
+    a new size on every frame.
+  - A terminal keeps its size while its pane glides (maximize, split, close) and takes the new one when the pane
+    has stood still (`ClickObserving.Host.setFrameSize`); what follows the pointer still resizes it live.
+  - Every tab's panes stay in the window, the other tabs' unseen (`PaneTreeView`, `PaneFrame.hidden`): changing tab
+    is a fade, not panes built and taken down. An unseen pane's terminal draws nothing (`SoltzTerminalModel.isShown`),
+    is hidden from AppKit and has no `PaneDrop`: AppKit offers a drag to a view whatever SwiftUI shows of it. It
+    is given its first size all the same (`Host.setFrameSize`): a shell started in a pane not yet seen, as in a
+    tab reopened at launch, prints for that grid. For none, zsh's first prompt stood rows down once the tab was
+    shown.
+  - Text does not change weight or colour inside an animation (`.animation(nil, value:)`, as on `TabChip`): SwiftUI
+    draws such text again on the CPU for every frame and waits on the window server each time.
+  - What animates for as long as a state lasts runs in Core Animation (`Breathing`, the agent mark), and the
+    system's slide of a sheet is skipped (`SheetCards.init`): the sheet is clear, so only the wait was seen.
 - **Form inputs**: a grouped `Form`'s own rows (`TextField("Label", text:, prompt:)`): label left, value typed at
   the right, no box. Never `.roundedBorder`: it paints a black box on the glass.
 - **Text boxes** (`TextEditor`): `.scrollContentBackground(.hidden)` plus `.background(.fill.quaternary, in: ...)`.
+
+- **Terminal text is read on glass**, which is lighter than the dark palette's background: dimmed text keeps three
+  quarters of its colour (`faint-opacity`, `SoltzTerminalModel.faint`), the dark palette's grey is lighter than
+  Afterglow's (`darkGrey`), and a pane without the keys is dimmed no further than `Theme.paneUnfocused`, 0.7: the
+  two dimmings multiply. Not `minimum-contrast`: with a clear background Ghostty measures against black, turns what
+  fails pure white, and in light turns all text white. The workspace capture has dimmed and grey lines to look at.
 
 ## Checking a visual change
 
@@ -114,6 +182,10 @@ Read the `*-live.png` files (window over a colourful stand-in desktop). A new pa
 `Snapshot.swift`. `new-host-opening.png`, `new-host-closing.png`, `pane-maximizing.png`, `tab-to-files.png`, `drop-to-pane.png`, `pane-floating.png` and `float-minimizing.png` are
 frame-by-frame films of a transition: no frame may show a grey panel, the scrim at full strength before its card, or
 a jump (that is a flicker on screen). Film a new transition with `film(...)` in `Snapshot.swift`.
+
+The same run prints how each motion kept its pace (`[INFO] pace of …`, `pace(...)` in `Snapshot.swift`): the main
+thread's passes in the half second after the change, in order, in ms. One longer than a frame of the display (8.3 ms
+at 120 Hz) is a frame the motion did not get: a run of them is a stutter, a long first one a late start.
 
 ## Tests
 
@@ -142,6 +214,17 @@ The user chose to keep the key in the Keychain and accept the prompt.
 
 The app icon is `App/Icon/AppIcon.icns` (`scripts/make-icon.sh`); the layered `AppIcon.icon` is used only where full
 Xcode is installed.
+
+## Agents
+
+`Agents.swift`: while Settings' "Use Connected Hosts" is on (`SettingsKey.agents`, off by default), the app is a
+Model Context Protocol server on a Unix socket, `mcp.sock` in the data folder (`Workspace.serveAgents`). One JSON-RPC
+message a line, which is MCP's stdio framing, so the command an agent is given is `nc -U <socket>`. Two tools:
+`list_hosts`, and `run_command`, which runs over a session that is connected (`Session.run` in the core: an exec
+channel beside the shell, a time limit, stdout kept to 256 KB). Both eras of the protocol are answered: `initialize`,
+and 2026-07-28's `server/discover` with the version in each request's `_meta`.
+
+Check a change with `sh scripts/e2e.sh` (its Agents step sends a tool call through `nc -U` to the throwaway sshd).
 
 ## Updates
 
@@ -174,5 +257,8 @@ These came out of a security audit; keep them when changing the code they cover.
 - **Clipboard**: a terminal program asks before writing it; reading it is refused (`SoltzTerminalModel.confirm`).
 - **Test harnesses** (`--smoke`, `--e2e`, `--snapshot`) are never in `build/Soltz.app`.
 - **Channels**: every channel a server tries to open that was not asked for is refused (`refuse` in `client.rs`).
+- **Agents**: off unless the user turns it on. A Unix socket of mode 600, never a TCP port (a web page reaches
+  those). An agent's command goes only to a host with a session connected now: the server opens no connection,
+  answers no host-key question and reads nothing from the vault. No command or output of it is logged.
 - **Build**: hardened runtime, `--locked` cargo builds, the terminal engine pinned by commit and by the hash of its
   library (`ghostty_sha256` in `scripts/bundle-app.sh`; update it only together with the package pin).

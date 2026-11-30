@@ -67,13 +67,41 @@ public struct SplitTab: Codable, Equatable, Sendable, Identifiable {
 
 extension PaneNode {
     public var leaves: [LeafNode] {
+        var out: [LeafNode] = []
+        collectLeaves(into: &out)
+        return out
+    }
+
+    private func collectLeaves(into out: inout [LeafNode]) {
         switch self {
-        case .leaf(let leaf): [leaf]
-        case .split(let split): split.first.leaves + split.second.leaves
+        case .leaf(let leaf): out.append(leaf)
+        case .split(let split):
+            split.first.collectLeaves(into: &out)
+            split.second.collectLeaves(into: &out)
         }
     }
 
+    public var leafCount: Int {
+        switch self {
+        case .leaf: 1
+        case .split(let split): split.first.leafCount + split.second.leafCount
+        }
+    }
+
+    public var isSplit: Bool {
+        if case .split = self { true } else { false }
+    }
+
     public var sessionIds: [String] { leaves.map(\.sessionId) }
+
+    /// Encodes the tree's topology (leaves + split directions) without divider ratios, so layout animations run on
+    /// structural changes but stay off during 120 Hz divider drags.
+    public var structureKey: String {
+        switch self {
+        case .leaf(let leaf): leaf.id + ":" + leaf.sessionId
+        case .split(let split): "\(split.direction.rawValue)(\(split.first.structureKey),\(split.second.structureKey))"
+        }
+    }
 
     public var firstLeaf: LeafNode {
         switch self {
@@ -82,9 +110,23 @@ extension PaneNode {
         }
     }
 
-    public func findLeaf(_ paneId: String?) -> LeafNode? { leaves.first { $0.id == paneId } }
-    public func findLeaf(session sessionId: String) -> LeafNode? { leaves.first { $0.sessionId == sessionId } }
+    public func findLeaf(_ paneId: String?) -> LeafNode? {
+        guard let paneId else { return nil }
+        switch self {
+        case .leaf(let leaf): return leaf.id == paneId ? leaf : nil
+        case .split(let split): return split.first.findLeaf(paneId) ?? split.second.findLeaf(paneId)
+        }
+    }
+
+    public func findLeaf(session sessionId: String) -> LeafNode? {
+        switch self {
+        case .leaf(let leaf): return leaf.sessionId == sessionId ? leaf : nil
+        case .split(let split): return split.first.findLeaf(session: sessionId) ?? split.second.findLeaf(session: sessionId)
+        }
+    }
+
     public func contains(pane paneId: String?) -> Bool { findLeaf(paneId) != nil }
+    public func contains(session sessionId: String) -> Bool { findLeaf(session: sessionId) != nil }
 
     var isLeaf: Bool { if case .leaf = self { true } else { false } }
 

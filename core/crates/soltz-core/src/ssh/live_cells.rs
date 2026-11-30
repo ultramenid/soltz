@@ -43,6 +43,10 @@ impl<T> LiveCells<T> {
     pub async fn get(&self, key: &str) -> Option<Cell<T>> {
         self.cells.lock().await.get(key).map(Arc::clone)
     }
+
+    pub async fn remove(&self, key: &str) {
+        self.cells.lock().await.remove(key);
+    }
 }
 
 impl<T> Default for LiveCells<T> {

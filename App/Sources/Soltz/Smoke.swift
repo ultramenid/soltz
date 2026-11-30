@@ -48,12 +48,49 @@ enum Smoke {
         check("echo soltz-app-ok printed by the shell", await wait { first.screenLines.contains("soltz-app-ok") },
               first.screenLines.suffix(3).joined(separator: " | "))
 
-        workspace.newLocalTerminal(.right)
+        // /bin/sh says nothing of where it is (no OSC 7), as a shell under an agent says nothing: the system is asked.
+        workspace.route(Data("cd /private/tmp\n".utf8), from: first.id)
+        check("where a local shell is, and what is in front in it, are the system's word",
+              await wait { first.front?.folder == "/private/tmp" } && first.front?.argv.first?.hasSuffix("sh") == true
+                  && Front.agent(in: ["claude", "--continue"]) == "claude" && Front.agent(in: ["node", "--no-warnings", "/opt/homebrew/bin/gemini", "-m", "codex"]) == "gemini"
+                  && Front.agent(in: ["vim", "claude"]) == nil && Front.agent(in: ["/bin/zsh", "-l"]) == nil,
+              "\(first.front?.folder ?? "none") \(first.front?.argv ?? [])")
+        workspace.split(.right)
         let second = workspace.activeSession
         check("split right: two leaves in one tab",
               workspace.layout.root?.leaves.count == 2 && workspace.layout.splitTabs.count == 1 && second !== first)
         check("second shell opened, its pane on screen",
               await wait { second?.isAttached == true && second?.terminal.readScreenText() != nil })
+        if let second { workspace.route(Data("pwd -P\n".utf8), from: second.id) }
+        check("the new pane's shell is in the folder the first pane's was in",
+              await wait { second?.screenLines.contains("/private/tmp") == true }, "first in \(first.cwd ?? "none")")
+        var told: [String] = []
+        workspace.notify = { told.append("\($1.title): \($1.body)") }
+        workspace.noticeSettle = .milliseconds(1)
+        first.titled("◐ Fix it")
+        let working = first.agent == .working && first.title == "Fix it"
+        first.titled("✳ Fix it")
+        let waiting = first.agent == .waiting && first.title == "Fix it"
+        let stopped = await wait { told == ["Fix it: Finished, and waiting for you."] }
+        // The second pane has the keys: the first one's agent ringing the bell is asking, until its pane is come to.
+        first.sink.output(data: Data([7]))
+        let asking = await wait { first.agent == .asking }
+        // And the user is told: that it stopped, of its bell, and what a notification of its own says (OSC 9).
+        first.sink.output(data: Data("\u{1B}]9;Needs you\u{07}".utf8))
+        let all = ["Fix it: Finished, and waiting for you.", "Fix it: Asks for you.", "Fix it: Needs you"]
+        check("an agent in a pane without the keys that stops, rings or sends a notification is what the user is notified of",
+              stopped ? await wait { told == all } : false, "\(told)")
+        workspace.notify = nil
+        first.titled("me@this-mac: ~/Documents/cms-lakuna")
+        let folder = workspace.label(of: first) == "cms-lakuna"
+        first.titled("me@this-mac:~")
+        let tilde = workspace.label(of: first) == "~"
+        first.titled("vim: /etc/hosts")
+        check("a shell's own title is called by its folder, any other title as it is", folder && tilde && workspace.label(of: first) == "vim: /etc/hosts")
+        first.titled("~/a b")
+        check("an agent's mark is taken from the title: a spinner's frame is working, ✳ waiting, its bell in a pane without the keys asking, a shell's title none",
+              working && waiting && asking && first.agent == nil && first.title == "~/a b",
+              "working \(working), waiting \(waiting), asking \(asking)")
 
         workspace.closePane()
         check("close pane: one leaf left, still in a tab", workspace.layout.root?.leaves.count == 1 && workspace.layout.splitTabs.count == 1)
@@ -78,15 +115,29 @@ enum Smoke {
         workspace.newLocalTerminal(.right)
         workspace.newLocalTerminal()
         let kept = workspace.tabs.first?.id, gone = workspace.activeSession?.id ?? ""
+        let agent = workspace.tabs.first?.root.sessionIds.first ?? ""
         var saved = workspace.saved
         saved.panes[gone]?.hostID = "a-host-no-longer-saved"
+        saved.panes[agent]?.path = "/private/tmp"
+        saved.panes[agent]?.program = "stand-in"
         let read = (try? JSONEncoder().encode(saved)).flatMap { try? JSONDecoder().decode(SavedWorkspace.self, from: $0) }
         workspace.closeAll()
-        if let read { workspace.reopen(read) }
+        if let read { workspace.reopen(read, resuming: ["stand-in": "echo resumed-in-$(pwd -P)"]) }
         let back = await wait { workspace.sessions.count == 2 && workspace.sessions.values.allSatisfy(\.isAttached) }
         check("a launch reopens the tabs of last time, each pane where it was, without the pane whose host is gone",
               back && workspace.tabs.map(\.id) == [kept] && workspace.layout.root?.leaves.count == 2 && workspace.sessions[gone] == nil,
               "tabs \(workspace.tabs.count), sessions \(workspace.sessions.count), panes \(workspace.layout.root?.leaves.count ?? 0)")
+        check("a reopened local shell that had an agent is in its folder, typed what brings the agent back; the other is typed nothing",
+              await wait { workspace.sessions[agent]?.screenLines.contains("resumed-in-/private/tmp") == true }
+                  && !workspace.sessions.values.contains { $0.id != agent && $0.screenLines.contains { $0.contains("resumed-in") } })
+        workspace.closeAll()
+
+        // A pane that has never been on screen (a tab reopened at launch behind the one shown) has its terminal's
+        // size all the same: a shell prints its first prompt for that grid. For none, zsh's stood rows down.
+        workspace.newLocalTerminal()
+        let unseen = workspace.activeSession
+        workspace.newLocalTerminal()
+        check("a pane not yet seen has its terminal's size", await wait { unseen?.grid != nil })
         workspace.closeAll()
 
         await storage(workspace, check)
@@ -312,8 +363,9 @@ enum Smoke {
         // middle of the pane's terminal (which takes dropped text for itself).
         workspace.show(Workspace.thisMac)
         try? await Task.sleep(for: .milliseconds(300))
+        // Those on screen: another tab's panes stay in the window, their terminals hidden.
         func terminals(_ view: NSView) -> [NSView] {
-            (view.registeredDraggedTypes.contains(.string) ? [view] : []) + view.subviews.flatMap(terminals)
+            view.isHidden ? [] : (view.registeredDraggedTypes.contains(.string) ? [view] : []) + view.subviews.flatMap(terminals)
         }
         let main = NSApp.windows.first { $0.identifier?.rawValue == "main" }
         func onTerminal() -> NSPoint? {

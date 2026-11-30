@@ -1,4 +1,4 @@
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -16,18 +16,26 @@ pub trait OutputSink: Send + Sync {
     fn closed(&self, clean_exit: bool);
 }
 
+enum Delivery {
+    Output(Arc<dyn OutputSink>, Vec<u8>),
+    Closed(Arc<dyn OutputSink>, bool),
+}
+
 struct State {
-    sink: Option<Box<dyn OutputSink>>,
+    sink: Option<Arc<dyn OutputSink>>,
     gated: bool,
     pending: Vec<u8>,
     held_close: Option<bool>,
     flush_scheduled: bool,
     last_send: Option<Instant>,
+    /// FIFO queue of ready batches delivered without holding `state`'s mutex across FFI callbacks.
+    queue: VecDeque<Delivery>,
+    delivering: bool,
 }
 
 /// Raw output then a JSON bool close on one channel, so the close never overtakes
 /// output. Gated (local shells) until the terminal acks; bursts coalesce per window.
-struct OutputStream {
+pub(crate) struct OutputStream {
     window: Duration,
     state: Mutex<State>,
 }
@@ -43,63 +51,92 @@ impl OutputStream {
                 held_close: None,
                 flush_scheduled: false,
                 last_send: None,
+                queue: VecDeque::new(),
+                delivering: false,
             }),
         }
     }
 
-    fn output(self: &Arc<Self>, data: &[u8]) {
-        let mut state = self.state.lock().unwrap();
-        if state.gated {
-            state.pending.extend_from_slice(data);
-            if state.pending.len() >= MAX_BUFFERED {
-                Self::open(&mut state);
+    pub(crate) fn output(self: &Arc<Self>, data: &[u8]) {
+        let should_drain = {
+            let mut state = self.state.lock().unwrap();
+            if state.gated {
+                state.pending.extend_from_slice(data);
+                if state.pending.len() >= MAX_BUFFERED {
+                    Self::open_locked(&mut state);
+                } else {
+                    return;
+                }
+            } else {
+                if state.sink.is_none() {
+                    return;
+                }
+                state.pending.extend_from_slice(data);
+                if state.pending.len() >= MAX_BATCH {
+                    Self::enqueue_flush(&mut state);
+                } else if !state.flush_scheduled {
+                    let since = state.last_send.map(|t| t.elapsed());
+                    match since {
+                        Some(since) if since < self.window => {
+                            state.flush_scheduled = true;
+                            let stream = Arc::clone(self);
+                            let delay = self.window - since;
+                            crate::async_runtime::spawn(async move {
+                                tokio::time::sleep(delay).await;
+                                let should_drain = {
+                                    let mut state = stream.state.lock().unwrap();
+                                    state.flush_scheduled = false;
+                                    Self::enqueue_flush(&mut state);
+                                    Self::claim_drain(&mut state)
+                                };
+                                if should_drain {
+                                    stream.drain_delivery();
+                                }
+                            });
+                            return;
+                        }
+                        _ => Self::enqueue_flush(&mut state),
+                    }
+                } else {
+                    return;
+                }
             }
-            return;
-        }
-        if state.sink.is_none() {
-            return;
-        }
-        state.pending.extend_from_slice(data);
-        if state.pending.len() >= MAX_BATCH {
-            Self::flush(&mut state);
-            return;
-        }
-        if state.flush_scheduled {
-            return;
-        }
-        let since = state.last_send.map(|t| t.elapsed());
-        match since {
-            Some(since) if since < self.window => {
-                state.flush_scheduled = true;
-                let stream = Arc::clone(self);
-                let delay = self.window - since;
-                crate::async_runtime::spawn(async move {
-                    tokio::time::sleep(delay).await;
-                    let mut state = stream.state.lock().unwrap();
-                    state.flush_scheduled = false;
-                    Self::flush(&mut state);
-                });
-            }
-            _ => Self::flush(&mut state),
+            Self::claim_drain(&mut state)
+        };
+        if should_drain {
+            self.drain_delivery();
         }
     }
 
-    fn closed(&self, clean_exit: bool) {
-        let mut state = self.state.lock().unwrap();
-        if state.gated {
-            state.held_close = Some(clean_exit);
-            return;
+    pub(crate) fn closed(&self, clean_exit: bool) {
+        let should_drain = {
+            let mut state = self.state.lock().unwrap();
+            if state.gated {
+                state.held_close = Some(clean_exit);
+                return;
+            }
+            Self::enqueue_finish(&mut state, clean_exit);
+            Self::claim_drain(&mut state)
+        };
+        if should_drain {
+            self.drain_delivery();
         }
-        Self::finish(&mut state, clean_exit);
     }
 
     fn release(&self) {
-        Self::open(&mut self.state.lock().unwrap());
+        let should_drain = {
+            let mut state = self.state.lock().unwrap();
+            Self::open_locked(&mut state);
+            Self::claim_drain(&mut state)
+        };
+        if should_drain {
+            self.drain_delivery();
+        }
     }
 
     fn attach(&self, sink: Box<dyn OutputSink>) {
         let mut state = self.state.lock().unwrap();
-        state.sink = Some(sink);
+        state.sink = Some(Arc::from(sink));
         state.last_send = None;
     }
 
@@ -113,32 +150,60 @@ impl OutputStream {
         true
     }
 
-    fn open(state: &mut State) {
+    fn open_locked(state: &mut State) {
         if !state.gated {
             return;
         }
         state.gated = false;
         match state.held_close.take() {
-            Some(clean_exit) => Self::finish(state, clean_exit),
-            None => Self::flush(state),
+            Some(clean_exit) => Self::enqueue_finish(state, clean_exit),
+            None => Self::enqueue_flush(state),
         }
     }
 
-    fn finish(state: &mut State, clean_exit: bool) {
-        Self::flush(state);
-        if let Some(sink) = &state.sink {
-            sink.closed(clean_exit);
+    fn enqueue_finish(state: &mut State, clean_exit: bool) {
+        Self::enqueue_flush(state);
+        if let Some(sink) = state.sink.as_ref().map(Arc::clone) {
+            state.queue.push_back(Delivery::Closed(sink, clean_exit));
         }
     }
 
-    fn flush(state: &mut State) {
+    fn enqueue_flush(state: &mut State) {
         if state.pending.is_empty() {
             return;
         }
         let data = std::mem::take(&mut state.pending);
-        if let Some(sink) = &state.sink {
-            sink.output(data);
+        if let Some(sink) = state.sink.as_ref().map(Arc::clone) {
+            state.queue.push_back(Delivery::Output(sink, data));
             state.last_send = Some(Instant::now());
+        }
+    }
+
+    fn claim_drain(state: &mut State) -> bool {
+        if state.delivering || state.queue.is_empty() {
+            return false;
+        }
+        state.delivering = true;
+        true
+    }
+
+    /// Invokes sink callbacks in strict FIFO order without holding `self.state`'s mutex.
+    fn drain_delivery(&self) {
+        loop {
+            let next = {
+                let mut state = self.state.lock().unwrap();
+                match state.queue.pop_front() {
+                    Some(item) => item,
+                    None => {
+                        state.delivering = false;
+                        return;
+                    }
+                }
+            };
+            match next {
+                Delivery::Output(sink, data) => sink.output(data),
+                Delivery::Closed(sink, clean_exit) => sink.closed(clean_exit),
+            }
         }
     }
 }
@@ -173,7 +238,7 @@ impl TerminalOutputs {
         )
     }
 
-    fn get(&self, session_id: &str) -> Option<Arc<OutputStream>> {
+    pub(crate) fn get(&self, session_id: &str) -> Option<Arc<OutputStream>> {
         self.streams.lock().unwrap().get(session_id).cloned()
     }
 

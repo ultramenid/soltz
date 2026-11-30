@@ -9,17 +9,31 @@ public final class LocalFileProvider: FileProvider {
 
     /// Bytes per read: 1 MiB, larger than upstream's 256 KiB `CHUNK_SIZE` because a local disk is no wire.
     static let chunk = 1 << 20
+    /// Dedicated queue so blocking POSIX/FileManager I/O never occupies Swift's cooperative thread pool.
+    private static let ioQueue = DispatchQueue(label: "app.soltz.local-files", qos: .userInitiated, attributes: .concurrent)
+
+    private static func onIO<T: Sendable>(_ work: @escaping @Sendable () throws -> T) async throws -> T {
+        try await withCheckedThrowingContinuation { done in
+            ioQueue.async {
+                done.resume(with: Result { try work() })
+            }
+        }
+    }
 
     public init() {}
 
     public func list(_ path: String) async throws -> [FileEntry] {
-        // An entry that vanishes between listing and stat is left out rather than failing the folder.
-        try FileManager.default.contentsOfDirectory(atPath: path).compactMap { try? Self.entry(at: Paths.join(path, $0)) }
+        try await Self.onIO {
+            // An entry that vanishes between listing and stat is left out rather than failing the folder.
+            try FileManager.default.contentsOfDirectory(atPath: path).compactMap { try? Self.entry(at: Paths.join(path, $0)) }
+        }
     }
 
     public func stat(_ path: String) async throws -> Bool? {
-        var isDir: ObjCBool = false
-        return FileManager.default.fileExists(atPath: path, isDirectory: &isDir) ? isDir.boolValue : nil
+        try await Self.onIO {
+            var isDir: ObjCBool = false
+            return FileManager.default.fileExists(atPath: path, isDirectory: &isDir) ? isDir.boolValue : nil
+        }
     }
 
     public func home() async throws -> String {
@@ -27,18 +41,24 @@ public final class LocalFileProvider: FileProvider {
     }
 
     public func realpath(_ path: String) async throws -> String {
-        guard let resolved = Darwin.realpath(path, nil) else { throw Self.posixError(path) }
-        defer { free(resolved) }
-        return String(cString: resolved)
+        try await Self.onIO {
+            guard let resolved = Darwin.realpath(path, nil) else { throw Self.posixError(path) }
+            defer { free(resolved) }
+            return String(cString: resolved)
+        }
     }
 
     public func mkdir(_ path: String) async throws {
-        try FileManager.default.createDirectory(atPath: path, withIntermediateDirectories: false)
+        try await Self.onIO {
+            try FileManager.default.createDirectory(atPath: path, withIntermediateDirectories: false)
+        }
     }
 
     /// Fails, as `copyItem` does, when something is at `to`.
     public func copy(_ path: String, to: String) async throws {
-        try FileManager.default.copyItem(atPath: path, toPath: to)
+        try await Self.onIO {
+            try FileManager.default.copyItem(atPath: path, toPath: to)
+        }
     }
 
     /// With `/usr/bin/tar` (bsdtar), which makes every kind in `Archives`, zip included, by the ending (`-a`).
@@ -91,16 +111,20 @@ public final class LocalFileProvider: FileProvider {
 
     /// Never over a file that is there.
     public func createFile(_ path: String) async throws {
-        try Data().write(to: URL(filePath: path), options: .withoutOverwriting)
+        try await Self.onIO {
+            try Data().write(to: URL(filePath: path), options: .withoutOverwriting)
+        }
     }
 
     public func rename(_ from: String, to: String) async throws {
-        try FileManager.default.moveItem(atPath: from, toPath: to)
+        try await Self.onIO {
+            try FileManager.default.moveItem(atPath: from, toPath: to)
+        }
     }
 
     /// Moves to the Trash. Where that fails (a volume without one) the error surfaces; nothing is deleted for good.
     public func delete(_ path: String) async throws {
-        try trash(path)
+        try await Self.onIO { _ = try self.trash(path) }
     }
 
     /// Where the item went in the Trash.
@@ -115,44 +139,50 @@ public final class LocalFileProvider: FileProvider {
     /// The owner and group change only for who may change them (root, or the owner to a group of theirs):
     /// the system's error surfaces otherwise.
     public func changeMode(_ paths: [String], set: UInt32, clear: UInt32, owner: String?, group: String?, recursive: Bool) async throws {
-        let fm = FileManager.default
-        var change: [FileAttributeKey: Any] = [:]
-        // By id: `FileManager` quietly leaves the owner alone when given a name nobody has.
-        if let owner {
-            guard let user = getpwnam(owner) else { throw FileError("There’s no user named “\(owner)” on this Mac.") }
-            change[.ownerAccountID] = NSNumber(value: user.pointee.pw_uid)
+        try await Self.onIO {
+            let fm = FileManager.default
+            var change: [FileAttributeKey: Any] = [:]
+            // By id: `FileManager` quietly leaves the owner alone when given a name nobody has.
+            if let owner {
+                guard let user = getpwnam(owner) else { throw FileError("There’s no user named “\(owner)” on this Mac.") }
+                change[.ownerAccountID] = NSNumber(value: user.pointee.pw_uid)
+            }
+            if let group {
+                guard let found = getgrnam(group) else { throw FileError("There’s no group named “\(group)” on this Mac.") }
+                change[.groupOwnerAccountID] = NSNumber(value: found.pointee.gr_gid)
+            }
+            func apply(_ path: String, top: Bool) throws {
+                let attributes = try fm.attributesOfItem(atPath: path)
+                // A link inside is left alone, as `chmod -R` leaves it: changing it changes what it points to.
+                if !top, attributes[.type] as? FileAttributeType == .typeSymbolicLink { return }
+                let walks = recursive && attributes[.type] as? FileAttributeType == .typeDirectory
+                // Listed before the change (a folder losing its read bit could not be listed after) and, where that
+                // fails, after it (a folder only now gaining the bit).
+                var inside = walks ? try? fm.contentsOfDirectory(atPath: path) : []
+                let mode = (attributes[.posixPermissions] as? NSNumber)?.uint32Value ?? 0
+                change[.posixPermissions] = NSNumber(value: (mode & ~clear) | set)
+                try fm.setAttributes(change, ofItemAtPath: path)
+                if inside == nil { inside = try fm.contentsOfDirectory(atPath: path) }
+                for name in inside ?? [] { try apply(Paths.join(path, name), top: false) }
+            }
+            for top in paths { try apply(top, top: true) }
         }
-        if let group {
-            guard let found = getgrnam(group) else { throw FileError("There’s no group named “\(group)” on this Mac.") }
-            change[.groupOwnerAccountID] = NSNumber(value: found.pointee.gr_gid)
-        }
-        func apply(_ path: String, top: Bool) throws {
-            let attributes = try fm.attributesOfItem(atPath: path)
-            // A link inside is left alone, as `chmod -R` leaves it: changing it changes what it points to.
-            if !top, attributes[.type] as? FileAttributeType == .typeSymbolicLink { return }
-            let walks = recursive && attributes[.type] as? FileAttributeType == .typeDirectory
-            // Listed before the change (a folder losing its read bit could not be listed after) and, where that
-            // fails, after it (a folder only now gaining the bit).
-            var inside = walks ? try? fm.contentsOfDirectory(atPath: path) : []
-            let mode = (attributes[.posixPermissions] as? NSNumber)?.uint32Value ?? 0
-            change[.posixPermissions] = NSNumber(value: (mode & ~clear) | set)
-            try fm.setAttributes(change, ofItemAtPath: path)
-            if inside == nil { inside = try fm.contentsOfDirectory(atPath: path) }
-            for name in inside ?? [] { try apply(Paths.join(path, name), top: false) }
-        }
-        for top in paths { try apply(top, top: true) }
     }
 
     public func read(_ path: String, maxBytes: Int) async throws -> Data {
-        let handle = try FileHandle(forReadingFrom: URL(filePath: path))
-        defer { try? handle.close() }
-        let data = try handle.read(upToCount: maxBytes + 1) ?? Data()
-        guard data.count <= maxBytes else { throw FileError("“\(Paths.name(path))” is larger than \(FileRules.size(UInt64(maxBytes))).") }
-        return data
+        try await Self.onIO {
+            let handle = try FileHandle(forReadingFrom: URL(filePath: path))
+            defer { try? handle.close() }
+            let data = try handle.read(upToCount: maxBytes + 1) ?? Data()
+            guard data.count <= maxBytes else { throw FileError("“\(Paths.name(path))” is larger than \(FileRules.size(UInt64(maxBytes))).") }
+            return data
+        }
     }
 
     public func write(_ path: String, _ data: Data) async throws {
-        try data.write(to: URL(filePath: path), options: .atomic)
+        try await Self.onIO {
+            try data.write(to: URL(filePath: path), options: .atomic)
+        }
     }
 
     public func transfer(_ item: FileEntry, from source: any FileProvider, to destinationPath: String, id: String,
@@ -176,17 +206,28 @@ public final class LocalFileProvider: FileProvider {
                 }
             }
         }
-        let (dirs, files) = try plan(real, isDir: item.isDir, to: destinationPath, events: events)
+        let (dirs, files, unreadable) = try await Self.onIO {
+            try self.plan(real, isDir: item.isDir, to: destinationPath)
+        }
+        unreadable.forEach { events(.skipped($0)) }
         let total = files.reduce(0) { $0 + $1.size }
         var done: UInt64 = 0
         events(.progress(transferred: 0, total: total))
-        for dir in dirs where !FileManager.default.fileExists(atPath: dir) {
-            try FileManager.default.createDirectory(atPath: dir, withIntermediateDirectories: true)
+        if !dirs.isEmpty {
+            try await Self.onIO {
+                for dir in dirs where !FileManager.default.fileExists(atPath: dir) {
+                    try FileManager.default.createDirectory(atPath: dir, withIntermediateDirectories: true)
+                }
+            }
         }
         for file in files {
             try Task.checkCancellation()
-            if !(resume && Self.landed(file)) {
-                try Self.copy(file) { done += $0; events(.progress(transferred: done, total: total)) }
+            let alreadyLanded = resume ? (try await Self.onIO { Self.landed(file) }) : false
+            if !alreadyLanded {
+                try await Self.copy(file) {
+                    done += $0
+                    events(.progress(transferred: done, total: total))
+                }
             } else {
                 done += file.size
             }
@@ -196,20 +237,28 @@ public final class LocalFileProvider: FileProvider {
 
     // MARK: Copy engine
 
-    struct PlannedFile {
+    struct PlannedFile: Sendable {
         var from: String
         var to: String
         var size: UInt64
-        var attributes: [FileAttributeKey: Any]
+        var permissions: UInt32?
+        var modified: Date?
+
+        init(from: String, to: String, size: UInt64, attributes: [FileAttributeKey: Any]) {
+            self.from = from
+            self.to = to
+            self.size = size
+            self.permissions = (attributes[.posixPermissions] as? NSNumber)?.uint32Value
+            self.modified = attributes[.modificationDate] as? Date
+        }
     }
 
-    /// The directories to create (the root first) and the files to copy from `source`, a resolved path.
-    /// Symlinks inside a tree are left out, as upstream's `visit` does; unreadable entries are reported as skipped.
-    private func plan(_ source: String, isDir: Bool, to destination: String,
-                      events: @Sendable (TransferEvent) -> Void) throws -> ([String], [PlannedFile]) {
+    /// The directories to create (the root first), files to copy, and unreadable paths skipped from `source`.
+    /// Symlinks inside a tree are left out, as upstream's `visit` does.
+    private func plan(_ source: String, isDir: Bool, to destination: String) throws -> ([String], [PlannedFile], [String]) {
         guard isDir else {
             let attributes = try FileManager.default.attributesOfItem(atPath: source)
-            return ([], [PlannedFile(from: source, to: destination, size: Self.size(attributes), attributes: attributes)])
+            return ([], [PlannedFile(from: source, to: destination, size: Self.size(attributes), attributes: attributes)], [])
         }
         let root = URL(filePath: source, directoryHint: .isDirectory)
         var dirs = [destination], files: [PlannedFile] = [], unreadable: [String] = []
@@ -230,47 +279,75 @@ public final class LocalFileProvider: FileProvider {
             default: continue
             }
         }
-        unreadable.forEach { events(.skipped($0)) }
-        return (dirs, files)
+        return (dirs, files, unreadable)
     }
 
     /// Upstream `landed`: a Retry keeps a file whose size and mtime already match.
     private static func landed(_ file: PlannedFile) -> Bool {
         guard let there = try? FileManager.default.attributesOfItem(atPath: file.to),
-              let mine = file.attributes[.modificationDate] as? Date,
+              let mine = file.modified,
               let theirs = there[.modificationDate] as? Date else { return false }
         return size(there) == file.size && abs(mine.timeIntervalSince(theirs)) < 1
     }
 
+    private struct CopyHandles: @unchecked Sendable {
+        let input: FileHandle
+        let output: FileHandle
+    }
+
     /// Writes a hidden temp file beside the target and renames it over the target once complete, as upstream's
     /// `.soltz-part` files do, so a cancelled or failed copy never leaves a partial file under the final
-    /// name. The copy keeps the source's mode and modification date.
-    // shortcut: reads and writes block a cooperative-pool thread for the whole file; move them to a
-    // dedicated queue if many large local copies ever run at once.
-    private static func copy(_ file: PlannedFile, progress: (UInt64) -> Void) throws {
+    /// name. Disk I/O runs on `ioQueue` while `progress` runs on the caller's task.
+    private static func copy(_ file: PlannedFile, progress: (UInt64) -> Void) async throws {
         let dir = Paths.parent(file.to) ?? "/"
         // shortcut: a name near 255 bytes makes the temp name too long and the copy fails; trim it like
         // Upstream `temp_name` if that ever shows up.
         let part = Paths.join(dir, ".\(Paths.name(file.to)).\(UUID().uuidString.prefix(8)).soltz-part")
-        guard FileManager.default.createFile(atPath: part, contents: nil) else {
-            throw FileError("Couldn’t write to “\(Paths.name(dir))”.")
+        let handles: CopyHandles = try await onIO {
+            guard FileManager.default.createFile(atPath: part, contents: nil) else {
+                throw FileError("Couldn’t write to “\(Paths.name(dir))”.")
+            }
+            do {
+                let input = try FileHandle(forReadingFrom: URL(filePath: file.from))
+                do {
+                    let output = try FileHandle(forWritingTo: URL(filePath: part))
+                    return CopyHandles(input: input, output: output)
+                } catch {
+                    try? input.close()
+                    throw error
+                }
+            } catch {
+                try? FileManager.default.removeItem(atPath: part)
+                throw error
+            }
         }
         do {
-            let input = try FileHandle(forReadingFrom: URL(filePath: file.from))
-            defer { try? input.close() }
-            let output = try FileHandle(forWritingTo: URL(filePath: part))
-            defer { try? output.close() }
-            while let data = try input.read(upToCount: Self.chunk), !data.isEmpty {
+            while true {
                 try Task.checkCancellation()
-                try output.write(contentsOf: data)
-                progress(UInt64(data.count))
+                let written: Int = try await onIO {
+                    guard let data = try handles.input.read(upToCount: Self.chunk), !data.isEmpty else { return 0 }
+                    try handles.output.write(contentsOf: data)
+                    return data.count
+                }
+                if written == 0 { break }
+                progress(UInt64(written))
             }
             try Task.checkCancellation()
-            try FileManager.default.setAttributes(file.attributes.filter { $0.key == .posixPermissions || $0.key == .modificationDate },
-                                                  ofItemAtPath: part)
-            guard Darwin.rename(part, file.to) == 0 else { throw posixError(file.to) }
+            try await onIO {
+                try? handles.input.close()
+                try? handles.output.close()
+                var attrs: [FileAttributeKey: Any] = [:]
+                if let perms = file.permissions { attrs[.posixPermissions] = NSNumber(value: perms) }
+                if let mod = file.modified { attrs[.modificationDate] = mod }
+                if !attrs.isEmpty { try FileManager.default.setAttributes(attrs, ofItemAtPath: part) }
+                guard Darwin.rename(part, file.to) == 0 else { throw posixError(file.to) }
+            }
         } catch {
-            try? FileManager.default.removeItem(atPath: part)
+            try? await onIO {
+                try? handles.input.close()
+                try? handles.output.close()
+                try? FileManager.default.removeItem(atPath: part)
+            }
             throw error
         }
     }

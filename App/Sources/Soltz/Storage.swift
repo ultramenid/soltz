@@ -110,7 +110,12 @@ extension Workspace {
     ]
 
     private func seal(_ key: String, _ value: String) throws {
-        if value.isEmpty { try core.secretDelete(key: key) } else { try core.secretSet(key: key, value: value) }
+        let current = try core.secretGet(key: key)
+        if value.isEmpty {
+            if current != nil { try core.secretDelete(key: key) }
+        } else if current != value {
+            try core.secretSet(key: key, value: value)
+        }
     }
 
     /// `host` as it goes to disk: its variables' values, notes and commands moved to the vault, and the values of
@@ -250,9 +255,10 @@ extension Workspace {
     private func writeSecrets(_ edits: some Sequence<(String, String?)>, isNew: Bool) throws {
         for (key, value) in edits {
             guard let value else { continue }
+            let current = try core.secretGet(key: key)
             if !value.isEmpty {
-                try core.secretSet(key: key, value: value)
-            } else if !isNew {
+                if current != value { try core.secretSet(key: key, value: value) }
+            } else if !isNew, current != nil {
                 try core.secretDelete(key: key)
             }
         }

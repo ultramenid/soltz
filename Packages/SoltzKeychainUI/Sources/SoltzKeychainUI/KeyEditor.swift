@@ -37,6 +37,7 @@ public struct KeyEditor: View {
         let folder = KeychainRules.keychainFolders(folders).first { $0.id == newFolderID }
         _form = ViewState(initialValue: KeyForm(key ?? KeychainRules.newKey(in: folder), isNew: key == nil))
         _generating = ViewState(initialValue: key == nil && generate)
+        _loadingPublicKey = ViewState(initialValue: key != nil)
         self.connections = connections
         self.identities = identities
         self.folders = folders
@@ -110,18 +111,19 @@ public struct KeyEditor: View {
     private var publicKeySection: some View {
         Section("Public Key") {
             if let pub = storedPublicKey?.trimmingCharacters(in: .whitespacesAndNewlines), !pub.isEmpty {
+                let fingerprint = KeyText.fingerprint(pub)
                 Text(pub)
                     .font(.callout.monospaced())
                     .textSelection(.enabled)
                     .accessibilityLabel("Public key")
                 LabeledContent("Fingerprint") {
-                    Text(KeyText.fingerprint(pub) ?? "Not a valid public key")
+                    Text(fingerprint ?? "Not a valid public key")
                         .font(.callout.monospaced())
                         .textSelection(.enabled)
                 }
                 HStack {
                     Button("Copy Public Key") { KeyActions.copy(pub) }
-                    if let fingerprint = KeyText.fingerprint(pub) {
+                    if let fingerprint {
                         Button("Copy Fingerprint") { KeyActions.copy(fingerprint) }
                     }
                 }

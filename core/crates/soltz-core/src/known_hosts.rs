@@ -368,17 +368,17 @@ impl KnownHostsStore {
         vault_id: &str,
     ) -> KnownHost {
         let now = Utc::now().to_rfc3339();
-        {
-            let mut entries = self.entries.lock().await;
-            for e in entries.iter_mut() {
-                if live_for(e, host, port) {
-                    e.deleted_at = Some(now.clone());
-                    e.updated_at = now.clone();
-                }
+        let entry = new_entry(host, port, fingerprint, vault_id);
+        let mut entries = self.entries.lock().await;
+        for e in entries.iter_mut() {
+            if live_for(e, host, port) {
+                e.deleted_at = Some(now.clone());
+                e.updated_at = now.clone();
             }
-            self.save(&entries);
         }
-        self.add_new(host, port, fingerprint, vault_id).await
+        entries.push(entry.clone());
+        self.save(&entries);
+        entry
     }
 
     /// Trust `fingerprint` for host:port.

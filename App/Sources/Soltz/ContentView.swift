@@ -11,10 +11,6 @@ import SwiftUI
 /// desktop. Every host's sessions keep running whichever is shown.
 struct ContentView: View {
     @Environment(Workspace.self) private var workspace
-    @AppStorage(SettingsKey.appearance) private var appearance = AppearanceSetting.system
-    @AppStorage(SettingsKey.fontFamily) private var fontFamily = ""
-    @AppStorage(SettingsKey.fontSize) private var fontSize = Theme.terminalSize
-    @AppStorage(SettingsKey.lineHeight) private var lineHeight = Theme.terminalLineHeight
 
     var body: some View {
         @Bindable var workspace = workspace
@@ -22,20 +18,16 @@ struct ContentView: View {
             // In line with the pane cards beside it: their top, and the window's margin on the other edges.
             HomeView()
                 .padding(.leading, Theme.paneMargin).padding(.top, Theme.paneGap / 2).padding(.bottom, Theme.paneMargin)
+                // Hidden, it stands off the window's left edge as it was left, and the panes have its place.
+                .padding(.leading, workspace.sidebarHidden ? -(Theme.paneMargin + Theme.sidebarWidth) : 0)
+                .opacity(workspace.sidebarHidden ? 0 : 1)
+                .allowsHitTesting(!workspace.sidebarHidden)
+                .accessibilityHidden(workspace.sidebarHidden)
             Group {
                 if let key = workspace.shown {
-                    WorkspaceView(key: key).transition(Theme.arrival)
+                    WorkspaceView(key: key).transition(Theme.paneArrival)
                 } else {
-                    // It steps back while a popup's card is up: it showed through the card's edge.
-                    Text("Double-click a host to connect, or drag it here").font(Theme.body).foregroundStyle(.secondary)
-                        .opacity(SheetCards.shared.frame == nil ? 1 : 0).transition(.opacity)
-                        .animation(Theme.motion, value: SheetCards.shared.frame == nil)
-                        // A host dragged here from the sidebar opens its tab.
-                        .frame(maxWidth: .infinity, maxHeight: .infinity)
-                        .contentShape(.rect)
-                        .dropDestination(for: Dragged.self) { drags, _ in drags.first.map(workspace.openTab(for:)) ?? false }
-                        // An empty item keeps the bar at a workspace's height: the sidebar stays put when one opens.
-                        .toolbar { ToolbarItem(placement: .navigation) { Color.clear.frame(width: 1, height: 1) }.sharedBackgroundVisibility(.hidden) }
+                    EmptyWorkspaceHint()
                 }
             }
             .frame(maxWidth: .infinity, maxHeight: .infinity)
@@ -45,10 +37,25 @@ struct ContentView: View {
         .frame(minWidth: 760, minHeight: 480)
         .toolbar(removing: .title)
         .toolbarBackgroundVisibility(.hidden, for: .windowToolbar)
+        .toolbar {
+            ToolbarItem(placement: .navigation) {
+                let title = workspace.sidebarHidden ? "Show Sidebar" : "Hide Sidebar"
+                Button(title, systemImage: "sidebar.left") { workspace.setSidebar(hidden: !workspace.sidebarHidden) }
+                    .help(title)
+            }
+            ToolbarItem(placement: .navigation) {
+                if let key = workspace.shown {
+                    Text(workspace.name(of: key)).font(Theme.chromeStrong).lineLimit(1).padding(.horizontal, 4)
+                        .contentTransition(.opacity)
+                } else {
+                    // An empty item keeps the bar at a workspace's height: the sidebar stays put when one opens.
+                    Color.clear.frame(width: 1, height: 1)
+                }
+            }
+            .sharedBackgroundVisibility(.hidden)
+        }
         .background { WindowBackdrop().ignoresSafeArea() }
-        // One appearance for the whole app, from Settings: set per page or per window, the sidebar, the terminals, the file
-        // panes and the popups over them fell out of step with each other.
-        .onChange(of: appearance, initial: true) { NSApp.appearance = $1.appearance }
+        .background { SettingsBridge() }
         .sheet(item: $workspace.newHost) { NewHostView(form: $0) }
         .sheet(item: $workspace.connectForm) { QuickConnectView(form: $0).glassSheet() }
         .sheet(item: $workspace.editing) { EditHostSheet(host: $0) }
@@ -75,13 +82,11 @@ struct ContentView: View {
         .transferConflicts(workspace.transfers)
         .overlay { SheetCard() }
         .focusedSceneValue(\.workspace, workspace)
-        .onChange(of: TerminalFont(family: fontFamily, size: fontSize, lineHeight: lineHeight), initial: true) {
-            workspace.font = $1
-        }
         .task {
             AppDelegate.openAtOwnSize()
             workspace.installKeyMonitor()
             workspace.startNetworkWatch()
+            if !(Smoke.requested || E2E.requested || Snapshot.requested) { workspace.startNotices() } // no test run asks to notify
             await workspace.openVault()
             await workspace.reload()
             workspace.reopenWorkspace()
@@ -90,6 +95,62 @@ struct ContentView: View {
             if E2E.requested { await E2E.run(workspace) }
             if Snapshot.requested { await Snapshot.run(workspace) }
         }
+    }
+}
+
+/// Bridges `@AppStorage` preferences to the app and shared Ghostty controller without invalidating `ContentView` on
+/// settings changes.
+private struct SettingsBridge: View {
+    @Environment(Workspace.self) private var workspace
+    @AppStorage(SettingsKey.appearance) private var appearance = AppearanceSetting.system
+    @AppStorage(SettingsKey.fontFamily) private var fontFamily = ""
+    @AppStorage(SettingsKey.fontSize) private var fontSize = Theme.terminalSize
+    @AppStorage(SettingsKey.lineHeight) private var lineHeight = Theme.terminalLineHeight
+    @AppStorage(SettingsKey.agents) private var agents = false
+    @ViewState private var fontTask: Task<Void, Never>?
+
+    var body: some View {
+        let nextFont = TerminalFont(family: fontFamily, size: fontSize, lineHeight: lineHeight)
+        Color.clear
+            // One appearance for the whole app, from Settings: set per page or per window, the sidebar, the terminals,
+            // the file panes and the popups over them fell out of step with each other.
+            .onChange(of: appearance, initial: true) {
+                NSApp.appearance = $1.appearance
+                SoltzTerminalModel.syncAppearance()
+            }
+            .onChange(of: agents, initial: true) { workspace.serveAgents($1) }
+            .onChange(of: nextFont, initial: true) { old, next in
+                fontTask?.cancel()
+                if old == next || old.family != next.family || old.size != next.size {
+                    workspace.font = next
+                } else {
+                    // Debounce continuous line-height slider drags so Ghostty config isn't rewritten 60 times/sec.
+                    fontTask = Task {
+                        try? await Task.sleep(for: .milliseconds(60))
+                        guard !Task.isCancelled else { return }
+                        workspace.font = next
+                    }
+                }
+            }
+    }
+}
+
+/// Isolated empty-state hint so `SheetCards.shared.frame` changes never invalidate `ContentView`.
+private struct EmptyWorkspaceHint: View {
+    @Environment(Workspace.self) private var workspace
+
+    var body: some View {
+        let hiddenBySheet = SheetCards.shared.frame != nil
+        // It steps back while a popup's card is up: it showed through the card's edge.
+        Text("Double-click a host to connect, or drag it here").font(Theme.body).foregroundStyle(.secondary)
+            .opacity(hiddenBySheet ? 0 : 1).transition(.opacity)
+            .animation(Theme.motion, value: hiddenBySheet)
+            // A host dragged here from the sidebar opens its tab.
+            .frame(maxWidth: .infinity, maxHeight: .infinity)
+            .contentShape(.rect)
+            .dropDestination(for: Dragged.self) { drags, _ in
+                return drags.first.map(workspace.openTab(for:)) ?? false
+            }
     }
 }
 
@@ -154,7 +215,11 @@ private struct SettingsSheet: View {
         VStack(alignment: .leading, spacing: 0) {
             Text("Settings").font(Theme.title).padding(.horizontal, Theme.sheetInset).padding(.top, 20)
                 .accessibilityAddTraits(.isHeader)
-            SettingsView()
+            // In a window too short for every setting, they scroll between the title and Done.
+            ScrollView { SettingsView() }
+                .scrollBounceBehavior(.basedOnSize)
+                .frame(maxHeight: (NSApp.windows.first { $0.identifier?.rawValue == "main" }?.contentLayoutRect.height ?? .infinity) - Theme.settingsChrome)
+                .fixedSize(horizontal: false, vertical: true)
             HStack {
                 Spacer()
                 Button("Done") { dismiss() }
@@ -180,12 +245,14 @@ private struct WorkspaceView: View {
     var body: some View {
         let showsFiles = workspace.layout.root?.sessionIds.contains { workspace.sessions[$0]?.showsFiles == true } == true
         VStack(spacing: 0) {
-            PaneTreeView(store: workspace.layout, motion: Theme.motion) { sessionId in
-                if let session = workspace.sessions[sessionId] { PaneCard(session: session).transition(Theme.arrival) }
+            PaneTreeView(store: workspace.layout, motion: Theme.motion) { sessionId, hidden in
+                if let session = workspace.sessions[sessionId] {
+                    PaneCard(session: session, hidden: hidden)
+                }
             }
             // Panes glide to their places when one is split off, closed, maximized or its tab changes; dragging a
             // divider is not animated, it follows the pointer.
-            .animation(Theme.motion, value: workspace.layout.root?.sessionIds)
+            .animation(Theme.motion, value: workspace.layout.root?.structureKey)
             .animation(Theme.motion, value: workspace.layout.maximizedPaneId)
             .onGeometryChange(for: CGSize.self) { $0.size } action: { workspace.paneArea = $0 }
             .padding(.horizontal, Theme.paneMargin - Theme.paneGap / 2)
@@ -198,13 +265,6 @@ private struct WorkspaceView: View {
         }
         .animation(Theme.motion, value: showsFiles)
         .environment(\.filesStyle, .soltz)
-        .toolbar {
-            ToolbarItem(placement: .navigation) {
-                Text(workspace.name(of: key)).font(Theme.chromeStrong).lineLimit(1).padding(.horizontal, 4)
-                    .contentTransition(.opacity)
-            }
-            .sharedBackgroundVisibility(.hidden)
-        }
     }
 }
 
@@ -217,25 +277,8 @@ private struct FloatingPanes: View {
     var body: some View {
         HStack(alignment: .bottom, spacing: Theme.paneGap) {
             ForEach(workspace.floating.compactMap { workspace.sessions[$0] }, id: \.id) { session in
-                if workspace.minimized.contains(session.id) {
-                    Button { workspace.setMinimized(session.id, false) } label: {
-                        Label(workspace.label(of: session), systemImage: session.showsFiles ? TerminalSession.filesSymbol : "terminal")
-                            .lineLimit(1).frame(maxWidth: Theme.floatingCapsule).fixedSize() // as wide as its name, to a point
-                    }
-                    .buttonStyle(Pill(font: Theme.chrome))
-                    .help("Show \(workspace.label(of: session))")
-                    .transition(Theme.arrival)
-                } else {
-                    PaneCard(session: session, floating: true)
-                        .frame(width: Theme.floatingPane.width, height: Theme.floatingPane.height)
-                        // Lifted off the panes under it, which are the same glass: the one shadow in the app, in the
-                        // scrim's colour.
-                        .background {
-                            RoundedRectangle(cornerRadius: Theme.paneRadius, style: .continuous)
-                                .fill(Color(nsColor: .shadowColor).opacity(Theme.scrim)).blur(radius: 16).offset(y: 6)
-                        }
-                        .transition(Theme.arrival)
-                }
+                FloatingPaneSlot(session: session, minimized: workspace.minimized.contains(session.id))
+                    .transition(InstantRemoval())
             }
         }
         .padding(.trailing, Theme.paneMargin + Theme.paneGap).padding(.bottom, Theme.bottomBar + Theme.paneGap)
@@ -245,12 +288,66 @@ private struct FloatingPanes: View {
     }
 }
 
+/// Fades in on insertion and disappears immediately on removal (no animated fade-out leaving an empty glass shell
+/// while the single TerminalView reparents back into the pane tree).
+private struct InstantRemoval: Transition {
+    func body(content: Content, phase: TransitionPhase) -> some View {
+        content
+            .opacity(phase == .willAppear ? 0 : 1)
+            .opacity(phase == .didDisappear ? 0 : 1)
+            .animation(nil, value: phase == .didDisappear)
+    }
+}
+
+/// Keeps a minimized floating pane's `PaneCard` mounted (hidden and paused) at its 400×250 frame so Ghostty's app
+/// mailbox never stalls while minimized and restoring never rebuilds or reflows the terminal.
+private struct FloatingPaneSlot: View {
+    let session: TerminalSession
+    let minimized: Bool
+    @Environment(Workspace.self) private var workspace
+
+    var body: some View {
+        // Real ZStack (not Group) so `.overlay` keeps a single persistent PaneCard identity across minimize/restore.
+        ZStack(alignment: .bottomTrailing) {
+            if minimized {
+                Button { workspace.setMinimized(session.id, false) } label: {
+                    Label(workspace.label(of: session), systemImage: session.showsFiles ? TerminalSession.filesSymbol : "terminal")
+                        .lineLimit(1).frame(maxWidth: Theme.floatingCapsule).fixedSize() // as wide as its name, to a point
+                }
+                .buttonStyle(Pill(font: Theme.chrome))
+                .help("Show \(workspace.label(of: session))")
+                .transition(Theme.arrival)
+            } else {
+                Color.clear.frame(width: Theme.floatingPane.width, height: Theme.floatingPane.height)
+            }
+        }
+        .overlay(alignment: .bottomTrailing) {
+            PaneCard(session: session, floating: true, hidden: minimized)
+                .frame(width: Theme.floatingPane.width, height: Theme.floatingPane.height)
+                // Lifted off the panes under it, which are the same glass: the one shadow in the app, in the
+                // scrim's colour.
+                .background {
+                    if !minimized {
+                        RoundedRectangle(cornerRadius: Theme.paneRadius, style: .continuous)
+                            .fill(Color(nsColor: .shadowColor).opacity(Theme.scrim)).blur(radius: 16).offset(y: 6)
+                            .transition(.opacity)
+                    }
+                }
+                .opacity(minimized ? 0 : 1)
+                .allowsHitTesting(!minimized)
+                .accessibilityHidden(minimized)
+        }
+    }
+}
+
 /// One pane: a session's terminal in a card with a header (title, directory, split, maximize, float, close), or its
 /// host's files (`FilesPane`, a card of its own), and the connecting or ended state over either. `floating`, it is a
 /// floating one's card (`FloatingPanes`): no part of a split.
 private struct PaneCard: View {
     let session: TerminalSession
     var floating = false
+    /// In the window unseen, behind a maximized pane or in another tab: it takes no drag and its terminal is hidden.
+    var hidden = false
     @Environment(Workspace.self) private var workspace
     /// Narrower than `Theme.paneNarrow` (the window was made small, or a divider dragged): the header sheds buttons.
     @ViewState private var narrow = false
@@ -258,93 +355,46 @@ private struct PaneCard: View {
     var body: some View {
         let layout = workspace.layout
         let isActive = floating || layout.root?.findLeaf(layout.activePaneId)?.sessionId == session.id
-        let isSplit = !floating && (layout.root?.leaves.count ?? 0) > 1
+        let isSplit = !floating && layout.root?.isSplit == true
         let shape = RoundedRectangle(cornerRadius: Theme.paneRadius, style: .continuous)
-        let over = workspace.dropTarget == Workspace.panel + session.id, side = over ? workspace.dropSide : nil
         Group {
             if session.showsFiles {
-                // In a hosting view of its own, as the terminal is, so that a click anywhere in it makes the pane the
-                // active one (`ClickObserving`). What the pane reads from the environment goes in with it.
-                ClickObserving(content: FilesPane(session: session, buttons: AnyView(buttons(isSplit: isSplit)))
+                // In a hosting view of its own so that a click anywhere in it makes the pane active (`ClickObserving`).
+                ClickObserving(content: FilesPane(session: session, buttons: AnyView(PaneButtons(session: session, floating: floating, isSplit: isSplit, narrow: narrow)))
                                    .environment(workspace).environment(\.filesStyle, .soltz),
+                               unseen: hidden,
                                onClick: { workspace.activatePane(of: session.id) })
             } else {
-                // The same glass as the sidebar's hosts card.
-                terminal(isSplit: isSplit).glassEffect(.regular, in: shape)
+                VStack(spacing: 0) {
+                    PaneHeader(session: session, floating: floating, isSplit: isSplit, narrow: narrow, hidden: hidden)
+                    SoltzTerminalView(session.terminal, unseen: hidden, animated: Theme.motion != nil) {
+                        workspace.activatePane(of: session.id)
+                    }
+                    .padding(.horizontal, 8)
+                    .padding(.bottom, 8)
+                }
+                // The same glass as the sidebar's hosts card, kept mounted so switching back to a tab never rebuilds
+                // NSGlassEffectView synchronously on the main thread.
+                .glassEffect(.regular, in: shape)
             }
         }
         // Which pane of a split has the keys: the others step back, and the outline moves to it.
         .opacity(isActive || !isSplit ? 1 : Theme.paneUnfocused)
         .overlay {
             if isActive && isSplit {
-                shape.strokeBorder(.primary.opacity(0.35), lineWidth: 1).allowsHitTesting(false).transition(.opacity)
+                shape.strokeBorder(.primary.opacity(Theme.paneOutline), lineWidth: 1).allowsHitTesting(false).transition(.opacity)
             }
         }
         .animation(Theme.motion, value: isActive && isSplit)
         .animation(Theme.motion, value: isActive || !isSplit)
-        .overlay(alignment: .bottom) {
-            if session.ended || !session.isAttached { state.transition(Theme.arrival) }
-        }
-        .animation(Theme.motion, value: session.ended || !session.isAttached)
+        .overlay(alignment: .bottom) { PaneStateOverlay(session: session) }
         // A host or a session dragged here from the sidebar is new work beside this pane; a tab dragged here from
-        // the strip joins it, and so does another pane, dragged by its header (`PaneDrop` takes the drag). The
-        // half the new pane would take lights up, and glides as the pointer nears another side; all of it lights
-        // up under a pane held over its middle, which changes places with this one.
-        .overlay { if !floating { PaneDrop(onDragOver: dragOver, onDrop: drop).allowsHitTesting(false) } }
-        .overlay {
-            GeometryReader { box in
-                if over {
-                    let wide = side == .left || side == .right, tall = side == .top || side == .bottom
-                    shape.fill(.tint.opacity(Theme.dropFill)).overlay { shape.strokeBorder(.tint, lineWidth: 2) }
-                        .frame(width: wide ? box.size.width / 2 : nil, height: tall ? box.size.height / 2 : nil)
-                        .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: side.map(Self.edge) ?? .center)
-                        .transition(.opacity)
-                }
-            }
-            .allowsHitTesting(false)
-        }
-        .animation(Theme.motion, value: over ? side?.rawValue ?? "middle" : nil)
+        // the strip joins it, and so does another pane, dragged by its header (`PaneDrop` takes the drag).
+        // Keep `PaneDrop` mounted and toggle `isHidden` so switching tabs or maximizing never reallocates NSViews.
+        .overlay { if !floating { PaneDrop(hidden: hidden, onDragOver: dragOver, onDrop: drop).allowsHitTesting(false) } }
+        .overlay { if !floating { PaneDropOverlay(sessionID: session.id, shape: shape) } }
         .onGeometryChange(for: Bool.self) { $0.size.width < Theme.paneNarrow } action: { narrow = $0 }
         .padding(floating ? 0 : Theme.paneGap / 2)
-    }
-
-    private static func edge(_ side: SplitPosition) -> Alignment {
-        switch side {
-        case .left: .leading
-        case .right: .trailing
-        case .top: .top
-        case .bottom: .bottom
-        }
-    }
-
-    private func terminal(isSplit: Bool) -> some View {
-        VStack(spacing: 0) {
-            HStack(spacing: 6) {
-                // The pane's handle: dragged onto another pane it moves there, onto the tabs it becomes a tab.
-                HStack(spacing: 6) {
-                    Image(systemName: "chevron.right").font(.system(size: Theme.paneIcon - 2, weight: .semibold))
-                        .foregroundStyle(.secondary).accessibilityHidden(true)
-                    Text(session.title).font(Theme.chromeStrong).lineLimit(1)
-                    if let cwd = session.cwd {
-                        Text(Self.abbreviated(cwd)).font(Theme.chromeRegular).foregroundStyle(.secondary).lineLimit(1).truncationMode(.head)
-                            .contentTransition(.opacity).transition(.opacity)
-                    }
-                    Spacer(minLength: 2)
-                }
-                .frame(maxHeight: .infinity)
-                .contentShape(.rect)
-                .draggable(Dragged(kind: .pane, id: session.id)) { DragChip(title: session.title, systemImage: "terminal") }
-                buttons(isSplit: isSplit)
-            }
-            .padding(.leading, 12)
-            .padding(.trailing, 4)
-            .frame(height: Theme.paneHeader)
-            .clipped() // what does not fit a very narrow pane is cut, not drawn over the pane beside it
-            .animation(Theme.motion, value: session.cwd)
-            ClickObserving(content: SoltzTerminalView(session.terminal), onClick: { workspace.activatePane(of: session.id) })
-                .padding(.horizontal, 8)
-                .padding(.bottom, 8)
-        }
     }
 
     /// The app's drag is over this pane, there, or left it (neither). False when it cannot land here. Told on every
@@ -374,10 +424,71 @@ private struct PaneCard: View {
         return taken
     }
 
-    /// The pane's own buttons: each acts on this pane.
-    private func buttons(isSplit: Bool) -> some View {
+    private static let homePath = FileManager.default.homeDirectoryForCurrentUser.path(percentEncoded: false).trimmingCharacters(in: ["/"])
+
+    /// A home-relative path as shells show it.
+    static func abbreviated(_ path: String) -> String {
+        let home = homePath
+        let trimmed = path.trimmingCharacters(in: ["/"])
+        if trimmed == home { return "~" }
+        return trimmed.hasPrefix(home + "/") ? "~/" + trimmed.dropFirst(home.count + 1) : path
+    }
+}
+
+/// Isolated pane header so title/cwd/agent updates never re-evaluate `PaneCard`'s drop or terminal modifiers.
+private struct PaneHeader: View {
+    let session: TerminalSession
+    let floating: Bool
+    let isSplit: Bool
+    let narrow: Bool
+    let hidden: Bool
+    @Environment(Workspace.self) private var workspace
+
+    var body: some View {
+        let label = workspace.label(of: session)
+        HStack(spacing: 6) {
+            // The pane's handle: dragged onto another pane it moves there, onto the tabs it becomes a tab.
+            HStack(spacing: 6) {
+                ZStack {
+                    if let agent = session.agent {
+                        AgentMark(agent: agent, size: Theme.paneIcon, weight: .semibold, paused: hidden)
+                    } else {
+                        Image(systemName: "chevron.right").font(.system(size: Theme.paneIcon - 2, weight: .semibold))
+                            .foregroundStyle(.secondary).accessibilityHidden(true)
+                    }
+                }
+                .frame(width: Theme.paneIcon + 2, height: Theme.paneIcon + 2)
+                Text(label).font(Theme.chromeStrong).lineLimit(1)
+                if let cwd = session.cwd {
+                    Text(PaneCard.abbreviated(cwd)).font(Theme.chromeRegular).foregroundStyle(.secondary).lineLimit(1).truncationMode(.head)
+                        .contentTransition(.opacity).transition(.opacity)
+                }
+                Spacer(minLength: 2)
+            }
+            .frame(maxHeight: .infinity)
+            .contentShape(.rect)
+            .draggable(Dragged(kind: .pane, id: session.id)) { DragChip(title: label, systemImage: "terminal") }
+            PaneButtons(session: session, floating: floating, isSplit: isSplit, narrow: narrow)
+        }
+        .padding(.leading, 12)
+        .padding(.trailing, 4)
+        .frame(height: Theme.paneHeader)
+        .clipped() // what does not fit a very narrow pane is cut, not drawn over the pane beside it
+        .animation(Theme.motion, value: session.cwd)
+    }
+}
+
+/// The pane's own header buttons: each acts on this pane.
+private struct PaneButtons: View {
+    let session: TerminalSession
+    let floating: Bool
+    let isSplit: Bool
+    let narrow: Bool
+    @Environment(Workspace.self) private var workspace
+
+    var body: some View {
         let maximized = workspace.layout.maximizedPaneId != nil
-        return HStack(spacing: 2) {
+        HStack(spacing: 2) {
             if floating {
                 button("Back Among the Panes", "pip.exit") { workspace.restore(session.id) }
                 button("Minimize", "minus") { workspace.setMinimized(session.id, true) }
@@ -404,43 +515,82 @@ private struct PaneCard: View {
         .buttonStyle(PaneButton())
         .help(title)
     }
+}
 
-    private var state: some View {
-        HStack(spacing: 10) {
-            if session.ended {
-                // An SSH tab whose shell exited has closed; a failed or given-up one offers Reconnect.
-                let reconnectable = session.dropped && session.args != nil
-                Label(reconnectable ? "Disconnected" : "Session ended", systemImage: "stop.circle")
-                if reconnectable { Button("Reconnect") { workspace.reconnect(session) } }
-            } else {
-                // upstream's overlay while connecting, the automatic reconnect's waits included (ConnectionStatusPanel).
-                Label { Text(QuickConnectView.label(for: session.step)) } icon: { ProgressView().controlSize(.small) }
-                switch session.reconnectWait {
-                case .offline?: Text("You’re offline — reconnecting when the network is back").foregroundStyle(.secondary)
-                case .slow?: Text("Host still unreachable — retrying every 30 seconds").foregroundStyle(.secondary)
-                case nil: EmptyView()
+/// Isolated drop highlight: mounts `GeometryReader` only while a drag actually targets this pane.
+private struct PaneDropOverlay: View {
+    let sessionID: String
+    let shape: RoundedRectangle
+    @Environment(Workspace.self) private var workspace
+
+    var body: some View {
+        let over = workspace.dropTarget == Workspace.panel + sessionID
+        let side = over ? workspace.dropSide : nil
+        Group {
+            if over {
+                GeometryReader { box in
+                    let wide = side == .left || side == .right, tall = side == .top || side == .bottom
+                    shape.fill(.tint.opacity(Theme.dropFill)).overlay { shape.strokeBorder(.tint, lineWidth: 2) }
+                        .frame(width: wide ? box.size.width / 2 : nil, height: tall ? box.size.height / 2 : nil)
+                        .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: side.map(Self.edge) ?? .center)
+                        .transition(.opacity)
                 }
-                if session.autoReconnecting {
-                    Button("Reconnect") { workspace.reconnect(session) }
-                        .help("Try now; the retries start over from the shortest wait")
-                }
-                if session.args != nil { Button("Cancel") { session.connectTask?.cancel() } }
+                .allowsHitTesting(false)
             }
         }
-        .font(Theme.chrome)
-        .controlSize(.small)
-        .padding(.horizontal, 12)
-        .padding(.vertical, 6)
-        .glassEffect(.regular, in: .capsule)
-        .padding(12)
+        .animation(Theme.motion, value: over ? side?.rawValue ?? "middle" : nil)
     }
 
-    /// A home-relative path as shells show it.
-    static func abbreviated(_ path: String) -> String {
-        let home = FileManager.default.homeDirectoryForCurrentUser.path(percentEncoded: false).trimmingCharacters(in: ["/"])
-        let trimmed = path.trimmingCharacters(in: ["/"])
-        if trimmed == home { return "~" }
-        return trimmed.hasPrefix(home + "/") ? "~/" + trimmed.dropFirst(home.count + 1) : path
+    private static func edge(_ side: SplitPosition) -> Alignment {
+        switch side {
+        case .left: .leading
+        case .right: .trailing
+        case .top: .top
+        case .bottom: .bottom
+        }
+    }
+}
+
+/// Isolated connecting/ended pill so `step` and `reconnectWait` updates only re-evaluate this pill.
+private struct PaneStateOverlay: View {
+    let session: TerminalSession
+    @Environment(Workspace.self) private var workspace
+
+    var body: some View {
+        let visible = session.ended || !session.isAttached
+        Group {
+            if visible {
+                HStack(spacing: 10) {
+                    if session.ended {
+                        // An SSH tab whose shell exited has closed; a failed or given-up one offers Reconnect.
+                        let reconnectable = session.dropped && session.args != nil
+                        Label(reconnectable ? "Disconnected" : "Session ended", systemImage: "stop.circle")
+                        if reconnectable { Button("Reconnect") { workspace.reconnect(session) } }
+                    } else {
+                        // upstream's overlay while connecting, the automatic reconnect's waits included (ConnectionStatusPanel).
+                        Label { Text(QuickConnectView.label(for: session.step)) } icon: { ProgressView().controlSize(.small) }
+                        switch session.reconnectWait {
+                        case .offline?: Text("You’re offline — reconnecting when the network is back").foregroundStyle(.secondary)
+                        case .slow?: Text("Host still unreachable — retrying every 30 seconds").foregroundStyle(.secondary)
+                        case nil: EmptyView()
+                        }
+                        if session.autoReconnecting {
+                            Button("Reconnect") { workspace.reconnect(session) }
+                                .help("Try now; the retries start over from the shortest wait")
+                        }
+                        if session.args != nil { Button("Cancel") { session.connectTask?.cancel() } }
+                    }
+                }
+                .font(Theme.chrome)
+                .controlSize(.small)
+                .padding(.horizontal, 12)
+                .padding(.vertical, 6)
+                .glassEffect(.regular, in: .capsule)
+                .padding(12)
+                .transition(Theme.arrival)
+            }
+        }
+        .animation(Theme.motion, value: visible)
     }
 }
 
@@ -449,25 +599,94 @@ private struct PaneCard: View {
 // shortcut: a nested hosting view per pane only to see clicks; drop it once SoltzTerminal reports focus changes.
 private struct ClickObserving<Content: View>: NSViewRepresentable {
     let content: Content
+    /// Given, the content keeps its size while its pane glides to another (`Host.setFrameSize`), and while it is
+    /// unseen it is hidden from AppKit too, which offers a drag to a view whatever SwiftUI shows of it.
+    var unseen: Bool?
     let onClick: () -> Void
 
-    func makeNSView(context _: Context) -> Host {
-        let host = Host(rootView: content)
-        host.sizingOptions = []
-        return host
-    }
+    func makeNSView(context _: Context) -> Host { Host(content) }
 
     func updateNSView(_ host: Host, context _: Context) {
-        host.rootView = content
-        host.onClick = onClick
+        host.inner.rootView = content
+        (host.unseen, host.onClick) = (unseen, onClick)
     }
 
-    final class Host: NSHostingView<Content> {
+    final class Host: NSView {
+        let inner: NSHostingView<Content>
         var onClick: () -> Void = {}
+        private var lastClickEventNumber: Int?
+        var unseen: Bool? {
+            didSet {
+                guard unseen != oldValue else { return }
+                NSObject.cancelPreviousPerformRequests(withTarget: self, selector: #selector(hide), object: nil)
+                if unseen == true {
+                    NSObject.cancelPreviousPerformRequests(withTarget: self, selector: #selector(settle), object: nil)
+                    // Once it has faded: hidden at once, it would be gone before the pane around it.
+                    if Theme.motion != nil { perform(#selector(hide), with: nil, afterDelay: 0.35, inModes: [.common]) }
+                    else { isHidden = true }
+                } else {
+                    settle()
+                    isHidden = false
+                }
+            }
+        }
+
+        @objc private func hide() {
+            if unseen == true { isHidden = true }
+        }
+
+        init(_ content: Content) {
+            inner = NSHostingView(rootView: content)
+            inner.sizingOptions = []
+            super.init(frame: .zero)
+            wantsLayer = true
+            layerContentsRedrawPolicy = .never
+            clipsToBounds = true
+            addSubview(inner)
+        }
+
+        @available(*, unavailable) required init?(coder _: NSCoder) { nil }
+
+        override var isFlipped: Bool { true } // the content stays at the top left, whatever size it is kept at
+
+        override func viewWillMove(toWindow newWindow: NSWindow?) {
+            if newWindow == nil {
+                NSObject.cancelPreviousPerformRequests(withTarget: self, selector: #selector(hide), object: nil)
+                NSObject.cancelPreviousPerformRequests(withTarget: self, selector: #selector(settle), object: nil)
+            }
+            super.viewWillMove(toWindow: newWindow)
+        }
+
+        /// Hidden panes do not reflow while the window resizes; visible panes defer during animated glides.
+        override func setFrameSize(_ size: NSSize) {
+            super.setFrameSize(size)
+            guard unseen != true else {
+                NSObject.cancelPreviousPerformRequests(withTarget: self, selector: #selector(settle), object: nil)
+                return
+            }
+            NSObject.cancelPreviousPerformRequests(withTarget: self, selector: #selector(settle), object: nil)
+            let held = unseen != nil && !inLiveResize && NSEvent.pressedMouseButtons == 0 && Theme.motion != nil
+            if held, inner.frame.width > 0 {
+                perform(#selector(settle), with: nil, afterDelay: 0.05, inModes: [.common])
+            } else {
+                settle()
+            }
+        }
+
+        @objc private func settle() {
+            guard unseen != true else { return }
+            if inner.frame != bounds { inner.frame = bounds }
+        }
 
         override func hitTest(_ point: NSPoint) -> NSView? {
             let hit = super.hitTest(point)
-            if hit != nil, NSApp.currentEvent?.type == .leftMouseDown { onClick() }
+            if hit != nil, let event = NSApp.currentEvent, event.type == .leftMouseDown,
+               event.eventNumber != lastClickEventNumber
+            {
+                lastClickEventNumber = event.eventNumber
+                let click = onClick
+                DispatchQueue.main.async { click() }
+            }
             return hit
         }
     }
@@ -487,6 +706,8 @@ private struct PaneDrop: NSViewRepresentable {
         let middle: Bool
     }
 
+    /// Hidden panes keep their catcher mounted (avoiding NSView teardown on tab switches) while ignoring drags.
+    let hidden: Bool
     /// The drag is over the pane, there; neither when it left. False when it cannot land.
     let onDragOver: (Dragged?, Zone?) -> Bool
     /// It was dropped there; false when it cannot land here.
@@ -494,17 +715,21 @@ private struct PaneDrop: NSViewRepresentable {
 
     func makeNSView(context _: Context) -> Catcher {
         let view = Catcher()
+        view.isHidden = hidden
         view.registerForDraggedTypes([Dragged.pasteboardType])
         return view
     }
 
     func updateNSView(_ view: Catcher, context _: Context) {
+        if view.isHidden != hidden { view.isHidden = hidden }
         (view.onDragOver, view.onDrop) = (onDragOver, onDrop)
     }
 
     final class Catcher: NSView {
         var onDragOver: (Dragged?, Zone?) -> Bool = { _, _ in false }
         var onDrop: (Dragged, Zone) -> Bool = { _, _ in false }
+        private var cachedSequence: Int?
+        private var cachedDrag: Dragged?
 
         override func hitTest(_: NSPoint) -> NSView? { nil }
 
@@ -512,7 +737,7 @@ private struct PaneDrop: NSViewRepresentable {
 
         /// One of the operations the drag allows; none when it cannot land here.
         override func draggingUpdated(_ sender: any NSDraggingInfo) -> NSDragOperation {
-            guard let drag = Self.dragged(sender), onDragOver(drag, zone(of: sender)) else {
+            guard let drag = dragged(sender), onDragOver(drag, zone(of: sender)) else {
                 left()
                 return []
             }
@@ -520,8 +745,13 @@ private struct PaneDrop: NSViewRepresentable {
             return [NSDragOperation.copy, .move, .generic].first(where: allowed.contains) ?? .generic
         }
 
-        private static func dragged(_ sender: any NSDraggingInfo) -> Dragged? {
-            sender.draggingPasteboard.data(forType: Dragged.pasteboardType).flatMap { try? JSONDecoder().decode(Dragged.self, from: $0) }
+        private func dragged(_ sender: any NSDraggingInfo) -> Dragged? {
+            let seq = sender.draggingSequenceNumber
+            if cachedSequence == seq { return cachedDrag }
+            cachedSequence = seq
+            cachedDrag = sender.draggingPasteboard.data(forType: Dragged.pasteboardType)
+                .flatMap { try? JSONDecoder().decode(Dragged.self, from: $0) }
+            return cachedDrag
         }
 
         /// Where over the pane the pointer is, each way measured against the pane's own width and height.
@@ -534,13 +764,35 @@ private struct PaneDrop: NSViewRepresentable {
 
         private func left() { _ = onDragOver(nil, nil) }
         override func draggingExited(_: (any NSDraggingInfo)?) { left() }
-        override func draggingEnded(_: any NSDraggingInfo) { left() }
+        override func draggingEnded(_: any NSDraggingInfo) {
+            cachedSequence = nil
+            cachedDrag = nil
+            left()
+        }
         override func prepareForDragOperation(_: any NSDraggingInfo) -> Bool { true }
 
         override func performDragOperation(_ sender: any NSDraggingInfo) -> Bool {
+            let drag = dragged(sender)
+            cachedSequence = nil
+            cachedDrag = nil
             left()
-            return Self.dragged(sender).map { onDrop($0, zone(of: sender)) } ?? false
+            return drag.map { onDrop($0, zone(of: sender)) } ?? false
         }
+    }
+}
+
+/// Hugs the tab strip to its intrinsic width when tabs fit and clamps to the available width when scrolling,
+/// avoiding `ViewThatFits`'s 3x chip instantiation and cross-threshold chip teardown.
+private struct ClampedStrip: Layout {
+    func sizeThatFits(proposal: ProposedViewSize, subviews: Subviews, cache _: inout ()) -> CGSize {
+        guard let child = subviews.first else { return .zero }
+        let ideal = child.sizeThatFits(.unspecified)
+        let width = proposal.width.map { min($0, ideal.width) } ?? ideal.width
+        return CGSize(width: width, height: proposal.height ?? ideal.height)
+    }
+
+    func placeSubviews(in bounds: CGRect, proposal _: ProposedViewSize, subviews: Subviews, cache _: inout ()) {
+        subviews.first?.place(at: bounds.origin, proposal: ProposedViewSize(bounds.size))
     }
 }
 
@@ -548,69 +800,124 @@ private struct PaneDrop: NSViewRepresentable {
 private struct BottomBar: View {
     @Environment(Workspace.self) private var workspace
     @Namespace private var selection
+    /// Tabs are scrolled out of the strip at its start, at its end.
+    @ViewState private var hidden = [false, false]
+    @ViewState private var compactTitles = false
 
     var body: some View {
-        let status = workspace.activeSession.flatMap(workspace.status(of:))
         let tabs = workspace.tabs
-        let atEnd = workspace.dropTarget == Workspace.stripEnd
         HStack(spacing: 6) {
-            // More tabs than fit scroll sideways, inside the capsule.
-            ViewThatFits(in: .horizontal) {
-                chips(tabs)
+            // Single persistent strip: hugs its tabs when they fit, shortens titles when crowded, and scrolls with
+            // edge fades without tearing down TabChips across width thresholds.
+            ClampedStrip {
                 ScrollViewReader { strip in
-                    ScrollView(.horizontal) { chips(tabs) }.scrollIndicators(.hidden)
-                        // The tab shown stays in view: a new one, or one picked in the sidebar.
-                        .onChange(of: workspace.layout.activeSplitTabId, initial: true) { _, tab in
-                            withAnimation(Theme.motion) { strip.scrollTo(tab) }
+                    ScrollView(.horizontal) {
+                        HStack(spacing: 2) {
+                            ForEach(Array(tabs.enumerated()), id: \.element.id) { index, tab in
+                                TabChip(tab: tab, number: index + 1,
+                                        width: compactTitles ? Theme.tabTitleShort : Theme.tabTitle,
+                                        selection: selection)
+                                    .transition(Theme.arrival)
+                                    .id(tab.id)
+                            }
                         }
+                    }
+                    .scrollIndicators(.hidden)
+                    .scrollBounceBehavior(.basedOnSize, axes: .horizontal)
+                    .onScrollGeometryChange(for: [Bool].self) {
+                        [$0.contentOffset.x > 1, $0.contentOffset.x + $0.containerSize.width < $0.contentSize.width - 1]
+                    } action: { hidden = $1 }
+                    .onScrollGeometryChange(for: Bool.self) { geo in
+                        guard geo.containerSize.width > 0 else { return false }
+                        return geo.contentSize.width > geo.containerSize.width + 1
+                    } action: { _, overflows in
+                        if overflows, !compactTitles { compactTitles = true }
+                        else if !overflows, compactTitles, tabs.count <= 4 { compactTitles = false }
+                    }
+                    // Only at an end tabs are hidden beyond: the first tab, at the start, is not faded.
+                    .mask {
+                        HStack(spacing: 0) {
+                            LinearGradient(colors: [.black.opacity(hidden[0] ? 0 : 1), .black], startPoint: .leading, endPoint: .trailing)
+                                .frame(width: Theme.tabFade)
+                            Color.black
+                            LinearGradient(colors: [.black, .black.opacity(hidden[1] ? 0 : 1)], startPoint: .leading, endPoint: .trailing)
+                                .frame(width: Theme.tabFade)
+                        }
+                    }
+                    // The tab shown stays in view: a new one, or one picked in the sidebar.
+                    .onChange(of: workspace.layout.activeSplitTabId, initial: true) { _, tab in
+                        withAnimation(Theme.motion) { strip.scrollTo(tab) }
+                    }
                 }
             }
             .padding(3)
             .frame(height: Theme.tabBar)
             .glassEffect(.regular, in: .capsule)
+            .layoutPriority(1) // the bar's width is the tabs' before it is the empty end's
+            .animation(Theme.motion, value: hidden)
             // The selection glides to the tab shown; tabs make room for a new one, close the gap of a closed one
             // and change places with a dragged one.
             .animation(Theme.motion, value: workspace.layout.activeSplitTabId)
-            .animation(Theme.motion, value: workspace.dropTarget)
             .animation(Theme.motion, value: tabs.map(\.id))
-            // "+" asks what to open, the host's terminal or its files. It marks the end of the strip too: a tab
-            // dropped on the bar beyond it goes last, a sidebar row opens its tab.
-            Menu {
-                NewTabItems(terminal: { workspace.duplicate(workspace.activeSession, .tab, files: false) },
-                            files: workspace.activeSession?.args == nil ? nil : { workspace.showFiles(for: workspace.activeSession) })
-            } label: {
-                Image(systemName: "plus").font(Theme.chromeStrong).frame(width: Theme.tabBar, height: Theme.tabBar)
-                    .contentShape(.circle).glassEffect(.regular.interactive(), in: .circle)
+            BottomBarPlusButton()
+            BottomBarEndDrop()
+            BottomBarStatus()
+        }
+        .padding(.horizontal, Theme.paneMargin)
+        .frame(height: Theme.bottomBar)
+    }
+}
+
+private struct BottomBarPlusButton: View {
+    @Environment(Workspace.self) private var workspace
+
+    var body: some View {
+        let atEnd = workspace.dropTarget == Workspace.stripEnd
+        // "+" asks what to open, the host's terminal or its files. It marks the end of the strip too: a tab
+        // dropped on the bar beyond it goes last, a sidebar row opens its tab.
+        Menu {
+            NewTabItems(terminal: { workspace.duplicate(workspace.activeSession, .tab, files: false) },
+                        files: workspace.activeSession?.args == nil ? nil : { workspace.showFiles(for: workspace.activeSession) })
+        } label: {
+            Image(systemName: "plus").font(Theme.chromeStrong).frame(width: Theme.tabBar, height: Theme.tabBar)
+                .contentShape(.circle).glassEffect(.regular.interactive(), in: .circle)
+        }
+        .menuStyle(.button).buttonStyle(.plain).menuIndicator(.hidden).fixedSize()
+        .onGeometryChange(for: CGRect.self) { $0.frame(in: .global) } action: { workspace.plusFrame = $0 }
+        .help("New tab on this host, in the current directory: its terminal or its files (⇧⌘+)")
+        .accessibilityLabel("New Tab")
+        .overlay { if atEnd { Circle().strokeBorder(.tint, lineWidth: 2).allowsHitTesting(false).transition(.opacity) } }
+        .animation(Theme.motion, value: atEnd)
+    }
+}
+
+private struct BottomBarEndDrop: View {
+    @Environment(Workspace.self) private var workspace
+
+    var body: some View {
+        Color.clear.frame(minWidth: 12, maxWidth: .infinity).contentShape(.rect)
+            .dropDestination(for: Dragged.self) { drags, _ in
+                workspace.dropTarget = nil
+                return drags.first.map { workspace.dropped($0, before: nil) } ?? false
+            } isTargeted: { over in
+                if over { workspace.dropTarget = Workspace.stripEnd }
+                else if workspace.dropTarget == Workspace.stripEnd { workspace.dropTarget = nil }
             }
-            .menuStyle(.button).buttonStyle(.plain).menuIndicator(.hidden).fixedSize()
-            .onGeometryChange(for: CGRect.self) { $0.frame(in: .global) } action: { workspace.plusFrame = $0 }
-            .help("New tab on this host, in the current directory: its terminal or its files (⇧⌘+)")
-            .accessibilityLabel("New Tab")
-            .overlay { if atEnd { Circle().strokeBorder(.tint, lineWidth: 2).allowsHitTesting(false).transition(.opacity) } }
-            .animation(Theme.motion, value: atEnd)
-            Color.clear.frame(minWidth: 12, maxWidth: .infinity).contentShape(.rect)
-                .dropDestination(for: Dragged.self) { drags, _ in
-                    workspace.dropTarget = nil
-                    return drags.first.map { workspace.dropped($0, before: nil) } ?? false
-                } isTargeted: { over in
-                    if over { workspace.dropTarget = Workspace.stripEnd } else if atEnd { workspace.dropTarget = nil }
-                }
+    }
+}
+
+private struct BottomBarStatus: View {
+    @Environment(Workspace.self) private var workspace
+
+    var body: some View {
+        let status = workspace.activeSession.flatMap(workspace.status(of:))
+        Group {
             if let status {
                 Text(status).font(Theme.chromeRegular).foregroundStyle(.secondary).lineLimit(1)
                     .contentTransition(.opacity).transition(.opacity)
             }
         }
-        .padding(.horizontal, Theme.paneMargin)
-        .frame(height: Theme.bottomBar)
         .animation(Theme.motion, value: status) // Connecting… turning into Connected, or another pane's state
-    }
-
-    private func chips(_ tabs: [SplitTab]) -> some View {
-        HStack(spacing: 2) {
-            ForEach(Array(tabs.enumerated()), id: \.element.id) { index, tab in
-                TabChip(tab: tab, number: index + 1, selection: selection).transition(Theme.arrival).id(tab.id)
-            }
-        }
     }
 }
 
@@ -631,9 +938,12 @@ struct NewTabItems: View {
 private struct TabChip: View {
     let tab: SplitTab
     let number: Int
+    /// Its title, at most.
+    let width: CGFloat
     let selection: Namespace.ID
     @Environment(Workspace.self) private var workspace
     @ViewState private var hovering = false
+    @ViewState private var springLoadTask: Task<Void, Never>?
 
     var body: some View {
         let isActive = workspace.layout.activeSplitTabId == tab.id
@@ -641,9 +951,11 @@ private struct TabChip: View {
         let ended = workspace.hasEnded(tab)
         let session = tab.root.findLeaf(tab.activePaneId).flatMap { workspace.sessions[$0.sessionId] }
         let files = session?.showsFiles == true
+        let agent = workspace.agent(in: tab.root.sessionIds)
         let host = workspace.name(of: workspace.key(of: tab))
-        // A folder's name says little without its host's: the strip holds every host's tabs.
-        let title = files && tab.name == nil ? "\(host) · \(workspace.title(of: tab))" : workspace.title(of: tab)
+        // A folder's name says little without its host's: the strip holds every host's tabs. This Mac's need none.
+        let folder = files || session.map { $0.args != nil && $0.name == nil && $0.titleFolder != nil } == true
+        let title = folder && tab.name == nil ? "\(host) · \(workspace.title(of: tab))" : workspace.title(of: tab)
         let key = Workspace.key(tab.id)
         HStack(spacing: 5) {
             // One slot for the state and Close, so the tab keeps its width under the pointer.
@@ -654,6 +966,8 @@ private struct TabChip: View {
                         .transition(Theme.arrival)
                 } else if isPinned {
                     Image(systemName: "pin.fill").font(.system(size: 8)).transition(Theme.arrival)
+                } else if let agent, !ended {
+                    AgentMark(agent: agent, size: 9, weight: .semibold).transition(Theme.arrival)
                 } else {
                     Circle().fill(ended ? AnyShapeStyle(.tertiary) : AnyShapeStyle(.green)).frame(width: 6, height: 6)
                         .transition(Theme.arrival)
@@ -662,14 +976,18 @@ private struct TabChip: View {
             .frame(width: 12, height: 12)
             .animation(Theme.motion, value: isPinned)
             .animation(Theme.motion, value: ended)
+            .animation(Theme.motion, value: agent)
             if files { Image(systemName: TerminalSession.filesSymbol).font(.system(size: 9)).accessibilityHidden(true) }
-            Text(title).lineLimit(1).frame(maxWidth: 140).fixedSize()
+            Text(title).lineLimit(1).frame(maxWidth: isActive ? Theme.tabTitle : width).fixedSize() // the tab shown reads in full
         }
         .font(isActive ? Theme.chromeStrong : Theme.chrome)
         .foregroundStyle(isActive && !ended ? .primary : .secondary)
+        // Its weight and colour change at once. Animated, the text was drawn again on the CPU for every frame of
+        // the change, and each drawing waited on the window server.
+        .animation(nil, value: isActive)
         .padding(.leading, 7)
         .padding(.trailing, 11)
-        .frame(minWidth: 64, minHeight: Theme.tabPill, maxHeight: Theme.tabPill)
+        .frame(minWidth: min(64, width), minHeight: Theme.tabPill, maxHeight: Theme.tabPill)
         .background {
             if isActive {
                 Capsule().fill(Color(nsColor: .controlColor)).matchedGeometryEffect(id: "selection", in: selection)
@@ -689,34 +1007,48 @@ private struct TabChip: View {
         .draggable(Dragged(kind: .tab, id: tab.id)) { DragChip(title: title, systemImage: files ? TerminalSession.filesSymbol : "terminal") }
         // A tab dropped here takes this place, before this one; a sidebar row opens its tab.
         .dropDestination(for: Dragged.self) { drags, _ in
+            springLoadTask?.cancel()
             workspace.dropTarget = nil
             let taken = drags.first.map { workspace.dropped($0, before: tab.id) } ?? false
             Workspace.drags.notice("a \(drags.first?.kind.rawValue ?? "nothing", privacy: .public) dropped on a tab: \(taken ? "taken" : "refused", privacy: .public)")
             return taken
         } isTargeted: { over in
+            springLoadTask?.cancel()
             guard over else {
                 if workspace.dropTarget == key { workspace.dropTarget = nil }
                 return
             }
             workspace.dropTarget = key
             // Held over a tab, a drag brings it on screen: the drop can go on to one of its panes.
-            Task {
+            springLoadTask = Task {
                 try? await Task.sleep(for: .milliseconds(Theme.springLoad))
+                guard !Task.isCancelled else { return }
                 if workspace.dropTarget == key, workspace.layout.activeSplitTabId != tab.id { workspace.activate(tab.id) }
             }
         }
         // Where the dragged tab would go: before this one.
-        .overlay(alignment: .leading) {
-            if workspace.dropTarget == key {
-                Capsule().fill(.tint).frame(width: 3, height: Theme.tabPill - 2).offset(x: -3).transition(.opacity)
-            }
-        }
+        .overlay(alignment: .leading) { TabDropIndicator(key: key) }
         .help(ended ? "\(host) — \(title) — ended" : "\(host) — \(title)")
         .accessibilityElement(children: .combine)
-        .accessibilityLabel(ended ? "Tab \(number), \(title), ended" : "Tab \(number), \(title)")
+        .accessibilityLabel("Tab \(number), \(title)\(ended ? ", ended" : agent.map { ", agent \($0.rawValue)" } ?? "")")
         .accessibilityAddTraits(isActive ? [.isButton, .isSelected] : .isButton)
         .accessibilityAction { workspace.activate(tab.id) }
         .accessibilityAction(named: "Close Tab") { workspace.closeTab(tab.id) }
+    }
+}
+
+private struct TabDropIndicator: View {
+    let key: String
+    @Environment(Workspace.self) private var workspace
+
+    var body: some View {
+        let targeted = workspace.dropTarget == key
+        Group {
+            if targeted {
+                Capsule().fill(.tint).frame(width: 3, height: Theme.tabPill - 2).offset(x: -3).transition(.opacity)
+            }
+        }
+        .animation(Theme.motion, value: targeted)
     }
 }
 
@@ -724,6 +1056,7 @@ extension Workspace {
     /// A host's name: its saved host's, This Mac, or the title of a session whose host was deleted since.
     func name(of key: String) -> String {
         if key == Self.thisMac { return "This Mac" }
+        if let cached = hostNames[key] { return cached }
         if let host = connections.first(where: { $0.id == key }) { return host.name.flatMap { $0.isEmpty ? nil : $0 } ?? host.host }
         return tabs(of: key).first.map(title(of:)) ?? "Host"
     }

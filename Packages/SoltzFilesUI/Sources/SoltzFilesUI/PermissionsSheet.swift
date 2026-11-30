@@ -102,6 +102,9 @@ struct PermissionsSheet: View {
         }
         .padding(20)
         .frame(minWidth: 360)
+        .scrollContentBackground(.hidden)
+        .containerBackground(.clear, for: .window)
+        .presentationBackground(.clear)
     }
 
     private static func typed(_ text: String) -> String? {
