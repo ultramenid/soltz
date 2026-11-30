@@ -5,6 +5,10 @@ import SwiftUI
 /// `UserDefaults` keys of the settings: the appearance and the terminal font, which the main window applies live.
 enum SettingsKey {
     static let appearance = "appearance"
+    /// How much the window blurs beyond its glass's own (`WindowBackdrop.Layers`): 0, the glass alone, to 1.
+    static let blur = "windowBlur"
+    /// How much of what is behind the window comes through its glass: 1, all the glass lets through, to 0, none.
+    static let transparency = "windowTransparency"
     static let fontFamily = "terminalFontFamily"
     static let fontSize = "terminalFontSize"
     static let lineHeight = "terminalLineHeight"
@@ -34,11 +38,45 @@ enum AppearanceSetting: String, CaseIterable, Identifiable {
     }
 }
 
+/// A setting that is dragged, in a view of its own: it is written at every step of the drag, and whatever reads the
+/// setting is worked out again each time. Read by `SettingsView` itself, that was the whole form with every font's
+/// name in it, most of a frame a step, and the slider came after the pointer.
+private struct SliderRow: View {
+    let title: String
+    var range = 0.0...1.0
+    var step: Double?
+    /// The value is a multiple, shown beside the slider with its ends named (Line Height).
+    var times = false
+    @AppStorage private var value: Double
+
+    init(title: String, key: String, unset: Double, range: ClosedRange<Double> = 0...1, step: Double? = nil, times: Bool = false) {
+        (self.title, self.range, self.step, self.times) = (title, range, step, times)
+        _value = AppStorage(wrappedValue: unset, key)
+    }
+
+    var body: some View {
+        LabeledContent(title) {
+            if times, let step {
+                Slider(value: $value, in: range, step: step) {
+                    Text(title)
+                } minimumValueLabel: {
+                    Text("\(Int(range.lowerBound))×")
+                } maximumValueLabel: {
+                    Text("\(Int(range.upperBound))×")
+                }
+                .labelsHidden()
+                Text(value, format: .number.precision(.fractionLength(2))).monospacedDigit()
+            } else {
+                Slider(value: $value, in: range) { Text(title) }.labelsHidden()
+            }
+        }
+    }
+}
+
 struct SettingsView: View {
     @AppStorage(SettingsKey.appearance) private var appearance = AppearanceSetting.system
     @AppStorage(SettingsKey.fontFamily) private var fontFamily = ""
     @AppStorage(SettingsKey.fontSize) private var fontSize = Theme.terminalSize
-    @AppStorage(SettingsKey.lineHeight) private var lineHeight = Theme.terminalLineHeight
     @AppStorage(Updates.automatic) private var checksForUpdates = true
     @AppStorage(SettingsKey.agents) private var agents = false
     @AppStorage(SettingsKey.resume) private var resume = true
@@ -52,28 +90,23 @@ struct SettingsView: View {
                     ForEach(AppearanceSetting.allCases) { Text($0.title).tag($0) }
                 }
                 .pickerStyle(.segmented)
+                SliderRow(title: "Blur", key: SettingsKey.blur, unset: 0)
+                SliderRow(title: "Transparency", key: SettingsKey.transparency, unset: 1)
             }
             Section("Terminal") {
-                Picker("Font", selection: $fontFamily) {
-                    Text("Default").tag("")
-                    ForEach(families, id: \.self) { Text($0).tag($0) }
-                }
-                LabeledContent("Size") {
+                // With its size, as a font is named: the card fits the window it opens in, and does not scroll.
+                LabeledContent("Font") {
+                    Picker("Font", selection: $fontFamily) {
+                        Text("Default").tag("")
+                        ForEach(families, id: \.self) { Text($0).tag($0) }
+                    }
+                    .labelsHidden()
                     Stepper(value: $fontSize, in: 8...36, step: 1) {
                         Text("\(Int(fontSize)) pt").monospacedDigit()
                     }
+                    .accessibilityLabel("Size")
                 }
-                LabeledContent("Line Height") {
-                    Slider(value: $lineHeight, in: 1...2, step: 0.05) {
-                        Text("Line Height")
-                    } minimumValueLabel: {
-                        Text("1×")
-                    } maximumValueLabel: {
-                        Text("2×")
-                    }
-                    .labelsHidden()
-                    Text(lineHeight, format: .number.precision(.fractionLength(2))).monospacedDigit()
-                }
+                SliderRow(title: "Line Height", key: SettingsKey.lineHeight, unset: Theme.terminalLineHeight, range: 1...2, step: 0.05, times: true)
                 Toggle("Reopen Agents", isOn: $resume)
             }
             Section {
@@ -90,9 +123,14 @@ struct SettingsView: View {
             } footer: {
                 Text("An agent on this Mac can run commands on the hosts that have a tab open here. It cannot connect to another host or read a saved login. So can any program run as you, while this is on.")
             }
-            Section("Updates") {
+            Section {
                 Toggle("Check Automatically", isOn: $checksForUpdates)
-                LabeledContent("Version", value: Updates.current)
+            } header: {
+                HStack {
+                    Text("Updates")
+                    Spacer()
+                    Text("Version \(Updates.current)").foregroundStyle(.secondary)
+                }
             }
         }
         .formStyle(.grouped)

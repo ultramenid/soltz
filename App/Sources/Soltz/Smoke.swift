@@ -146,6 +146,7 @@ enum Smoke {
         await files(workspace, check)
         await keys(workspace, check)
         await titleBar(check)
+        await blur(check)
         await strayClick(workspace, check)
 
         try? await Task.sleep(for: .milliseconds(300)) // lets both closes reach the core before exit
@@ -157,8 +158,28 @@ enum Smoke {
     /// itself): the screen filled, then the size given back; a traffic light's own double click is not answered.
     /// The handler is called as the app's event monitor calls it: a test run's own monitor drops mouse events, at
     /// times before that one sees them.
+    /// Settings' Blur and Transparency: layers under the window's glass, as many and as solid as the settings say,
+    /// and none of them there to be paid for when they say nothing.
+    private static func blur(_ check: (String, Bool, String) -> Void) async {
+        let name = "Blur is that many clear layers under the window's glass, the last as far in as what is left; Transparency is the window's colour under them; neither is there when not asked for"
+        func find(_ view: NSView) -> WindowBackdrop.Layers? { (view as? WindowBackdrop.Layers) ?? view.subviews.lazy.compactMap(find).first }
+        guard let layers = NSApp.windows.first(where: { $0.identifier?.rawValue == "main" })?.contentView.flatMap(find) else {
+            return check(name, false, "no layers under the window's glass")
+        }
+        let shown = { layers.soft.map { $0.isHidden ? 0 : Double($0.alphaValue) } }
+        let none = shown().allSatisfy { $0 == 0 } && layers.fill.isHidden
+        UserDefaults.standard.set(0.5, forKey: SettingsKey.blur)
+        UserDefaults.standard.set(0.25, forKey: SettingsKey.transparency)
+        defer { [SettingsKey.blur, SettingsKey.transparency].forEach(UserDefaults.standard.removeObject) }
+        let half = (0..<Theme.blurLayers).map { min(max(0.5 * Double(Theme.blurLayers) - Double($0), 0), 1) }
+        let some = await wait { shown() == half && !layers.fill.isHidden && abs(layers.fill.alphaValue - 0.75) < 0.01 }
+        UserDefaults.standard.set(1.0, forKey: SettingsKey.blur)
+        let all = await wait { shown().allSatisfy { $0 == 1 } }
+        check(name, none && some && all, "none \(none), some \(some), all \(all), layers \(shown()), fill \(layers.fill.alphaValue)")
+    }
+
     private static func titleBar(_ check: (String, Bool, String) -> Void) async {
-        guard let window = NSApp.windows.first(where: { $0.isVisible && $0.sheetParent == nil }) else {
+        guard let window = NSApp.windows.first(where: { $0.isVisible && $0.identifier?.rawValue == "main" }) else {
             return check("a double click on the window's top strip", false, "no window")
         }
         /// A double click's second press at `x` of the strip (the middle for nil): answered, when it is on the bar.

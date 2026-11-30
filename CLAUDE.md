@@ -109,7 +109,18 @@ Swift packages in `Packages/`.
 The sidebar's hosts card is the reference. Every page and popup uses the same two layers and nothing else:
 
 1. **Window** — `WindowBackdrop()` (`App/Sources/Soltz/ContentView.swift`): untinted regular Liquid Glass over the
-   desktop. Never tint or darken it per page.
+   desktop. Never tint or darken it per page. Under the glass, in the window, are Settings' Blur and Transparency
+   (`WindowBackdrop.Layers`, `SettingsKey.blur`, `transparency`), which every glass over them has, the cards' too:
+   - **Transparency** is the window's own background colour, as solid as the setting says. A tint on the glass
+     changes its colour and keeps all of the desktop.
+   - **Blur** is clear glass, up to `Theme.blurLayers` of it: glass blurs what glass under it shows, and clear
+     glass does it without darkening. It is not free: each layer is one more pass over the whole window, and in a
+     large window on a busy Mac two cost a sixth of the frames, four a third. Nothing else works: no variant of
+     the glass blurs more, and a blur behind the window (`CGSSetWindowBackgroundBlurRadius`, a behind-window
+     `NSVisualEffectView`, in this window or in a child window under it) never reaches the glass on screen, though
+     the window server is paid for it; captures paint such a blur as a flat fill, and prove nothing about it.
+   `home-blur`, `home-blur-half` and `home-solid` are the captures. The Settings card fits the window it opens in
+   (`Theme.window`) without scrolling: a row added there has to find its height in the card.
 2. **Card** — `.glassEffect(.regular, in: .rect(cornerRadius:, style: .continuous))` on the window glass.
    Popups use `Theme.cardRadius`; the sidebar and the terminal and file panes use `Theme.paneRadius`.
 

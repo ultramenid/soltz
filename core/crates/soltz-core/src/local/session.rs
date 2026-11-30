@@ -22,6 +22,55 @@ const EXIT_REAP_WAIT: Duration = Duration::from_secs(2);
 
 // The pty can hit EOF just before the child is reaped; an unknown status counts
 // as unclean so the tab stays open with whatever the shell printed.
+/// How many times the reader asks again for output that is not there yet, before it sleeps until there is some.
+/// macOS hands a pty's output over a kilobyte a read. A reader that slept between kilobytes was woken for each,
+/// and took 160 MB/s; asked again at once, the next is there within microseconds, and it takes 270.
+#[cfg(target_os = "macos")]
+const READ_RETRIES: u32 = 100;
+
+/// Makes the pty not block, and returns a descriptor of its own to wait on: the reader and the writer share
+/// the pty's one open file, so neither blocks in it any more, and both wait here instead (`wait_for`). Not the
+/// master's own descriptor: `close` drops that under the threads, and its number can be another file's by then.
+#[cfg(target_os = "macos")]
+fn unblock(master: &dyn portable_pty::MasterPty) -> Option<Arc<std::os::fd::OwnedFd>> {
+    use std::os::fd::{FromRawFd, OwnedFd};
+    let fd = master.as_raw_fd()?;
+    let own = unsafe { libc::dup(fd) };
+    if own < 0 {
+        return None;
+    }
+    let own = unsafe { OwnedFd::from_raw_fd(own) };
+    let flags = unsafe { libc::fcntl(fd, libc::F_GETFL) };
+    if flags < 0 || unsafe { libc::fcntl(fd, libc::F_SETFL, flags | libc::O_NONBLOCK) } < 0 {
+        return None;
+    }
+    Some(Arc::new(own))
+}
+
+/// Sleeps until the pty can be read (`POLLIN`) or written (`POLLOUT`), or `timeout_ms` is over (-1: never).
+/// A hang-up or an error ends the sleep too: the read or the write that follows says which.
+#[cfg(target_os = "macos")]
+fn wait_for(fd: &std::os::fd::OwnedFd, events: libc::c_short, timeout_ms: i32) {
+    use std::os::fd::AsRawFd;
+    let mut poll = libc::pollfd { fd: fd.as_raw_fd(), events, revents: 0 };
+    unsafe { libc::poll(&mut poll, 1, timeout_ms) };
+}
+
+/// `write_all` for a pty that may not block: a full pty (a large paste) is waited for with `wait`, not an error.
+fn write_whole(writer: &mut dyn Write, mut data: &[u8], wait: impl Fn()) -> std::io::Result<()> {
+    use std::io::ErrorKind;
+    while !data.is_empty() {
+        match writer.write(data) {
+            Ok(0) => return Err(ErrorKind::WriteZero.into()),
+            Ok(n) => data = &data[n..],
+            Err(e) if e.kind() == ErrorKind::WouldBlock => wait(),
+            Err(e) if e.kind() == ErrorKind::Interrupted => {}
+            Err(e) => return Err(e),
+        }
+    }
+    Ok(())
+}
+
 pub(crate) fn exited_cleanly(child: &SharedChild, wait: Duration) -> bool {
     let deadline = Instant::now() + wait;
     loop {
@@ -177,6 +226,8 @@ impl LocalSessionManager {
             .take_writer()
             .map_err(|e| format!("Failed to take PTY writer: {e}"))?;
 
+        #[cfg(target_os = "macos")]
+        let pty = unblock(&*pair.master);
         let master = Arc::new(Mutex::new(Some(pair.master)));
         let child = Arc::new(Mutex::new(child));
         #[cfg(windows)]
@@ -202,10 +253,26 @@ impl LocalSessionManager {
         let id_r = session_id;
         let child_r = child;
         let sessions_r = Arc::clone(&self.sessions);
+        #[cfg(target_os = "macos")]
+        let pty_r = pty.clone();
         std::thread::spawn(move || {
             let mut buf = vec![0u8; 32 * 1024];
+            #[cfg(target_os = "macos")]
+            let mut misses = 0;
             loop {
                 match reader.read(&mut buf) {
+                    // Nothing yet (the pty does not block, see `unblock`): asked again, then slept for.
+                    #[cfg(target_os = "macos")]
+                    Err(e) if matches!(e.kind(), std::io::ErrorKind::WouldBlock | std::io::ErrorKind::Interrupted) => {
+                        misses += 1;
+                        match &pty_r {
+                            Some(pty) if misses > READ_RETRIES => {
+                                wait_for(pty, libc::POLLIN, -1);
+                                misses = 0;
+                            }
+                            _ => std::hint::spin_loop(),
+                        }
+                    }
                     Ok(0) | Err(_) => {
                         let clean = exited_cleanly(&child_r, EXIT_REAP_WAIT);
                         // Drop the session entry and tempfiles on natural exit so the writer
@@ -218,6 +285,10 @@ impl LocalSessionManager {
                         break;
                     }
                     Ok(n) => {
+                        #[cfg(target_os = "macos")]
+                        {
+                            misses = 0;
+                        }
                         if let Some(ref stream) = cached_stream {
                             stream.output(&buf[..n]);
                         } else {
@@ -230,8 +301,15 @@ impl LocalSessionManager {
 
         // Writer thread — channel input → PTY
         std::thread::spawn(move || {
+            // A full pty is waited for a moment at a time: should the wake-up be missed, the write is tried again.
+            let wait = || {
+                #[cfg(target_os = "macos")]
+                if let Some(pty) = &pty {
+                    wait_for(pty, libc::POLLOUT, 20);
+                }
+            };
             while let Ok(data) = input_rx.recv() {
-                if writer.write_all(&data).is_err() {
+                if write_whole(&mut *writer, &data, wait).is_err() {
                     break;
                 }
             }

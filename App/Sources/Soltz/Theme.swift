@@ -96,6 +96,7 @@ enum Theme {
     static let buttonHeight: CGFloat = 26       // 14.3 px
     static let settingsChrome: CGFloat = 120    // the Settings card around its rows (title, Done), and its margins in the window
     static let scrim = 0.32                     // the window behind a popup's card
+    static let blurLayers = 3                   // Settings' Blur at its most: clear glass under the window's own. Each is one more pass over the whole window: in a large window on a busy Mac, 2 cost a sixth of the frames and 4 a third
     static let dropFill = 0.16                  // the half of a pane a dropped row's pane would take
 }
 

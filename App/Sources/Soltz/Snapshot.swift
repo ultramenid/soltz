@@ -35,7 +35,7 @@ enum Snapshot {
         setenv("SHELL", "/bin/sh", 1)
         let fm = FileManager.default
         try? fm.createDirectory(at: output, withIntermediateDirectories: true)
-        guard let window = NSApp.windows.first(where: { $0.isVisible && $0.attachedSheet == nil && $0.contentView != nil }) else {
+        guard let window = NSApp.windows.first(where: { $0.isVisible && $0.attachedSheet == nil && $0.identifier?.rawValue == "main" }) else {
             print("[FAIL] no window to render")
             exit(1)
         }
@@ -66,6 +66,18 @@ enum Snapshot {
         await save("home-light", window)
         NSApp.appearance = NSAppearance(named: .darkAqua)
         await save("home-dark", window)
+        // Settings' Blur at its most, then Transparency most of the way to solid: the stand-in's shapes go, then its colour.
+        UserDefaults.standard.set(1.0, forKey: SettingsKey.blur)
+        await save("home-blur", window)
+        UserDefaults.standard.set(0.5, forKey: SettingsKey.blur) // a layer and a half
+        await save("home-blur-half", window)
+        UserDefaults.standard.removeObject(forKey: SettingsKey.blur)
+        UserDefaults.standard.set(0.3, forKey: SettingsKey.transparency)
+        await save("home-solid", window)
+        NSApp.appearance = NSAppearance(named: .aqua)
+        await save("home-solid-light", window)
+        NSApp.appearance = NSAppearance(named: .darkAqua)
+        UserDefaults.standard.removeObject(forKey: SettingsKey.transparency)
         // An update on offer in Home's footer.
         let feed = dataDir.appending(path: "latest.json")
         try? Data(#"{"tag_name":"v0.2.0","html_url":"https://github.com/soltz/soltz/releases/tag/v0.2.0"}"#.utf8).write(to: feed)

@@ -156,11 +156,59 @@ private struct EmptyWorkspaceHint: View {
 
 /// The window's backdrop: AppKit's Liquid Glass (`NSGlassEffectView`, regular style) filling a
 /// non-opaque window, so what is behind shows through, blurred. (`containerBackground(_:for: .window)` with a material
-/// left the window opaque, and a behind-window `NSVisualEffectView` read as a flat fill.)
+/// left the window opaque, and a behind-window `NSVisualEffectView` read as a flat fill.) Under the glass, Settings'
+/// Blur and Transparency (`Layers`).
 struct WindowBackdrop: NSViewRepresentable {
-    func makeNSView(context _: Context) -> NSGlassEffectView { Backdrop() }
+    @AppStorage(SettingsKey.blur) private var blur = 0.0
+    @AppStorage(SettingsKey.transparency) private var transparency = 1.0
 
-    func updateNSView(_: NSGlassEffectView, context _: Context) {}
+    func makeNSView(context _: Context) -> Layers { Layers() }
+
+    func updateNSView(_ view: Layers, context _: Context) { view.set(blur: blur, transparency: transparency) }
+
+    /// What lies under everything in the window, from the bottom: Settings' Transparency, Settings' Blur, the glass.
+    /// The glass has no strength to set, and what it shows is what is under it in the window and behind the window,
+    /// so both settings are layers under it there, and every glass over them, the cards' too, has them.
+    /// - Transparency is the window's own background colour, as solid as the setting says: with it the desktop
+    ///   comes through that much less. (A tint on the glass changes its colour and keeps all of the desktop.)
+    /// - Blur is clear glass, up to `Theme.blurLayers` of it: glass blurs what glass under it shows, and clear glass
+    ///   does it without darkening. No variant of the glass blurs more by itself, and a blur behind the window
+    ///   (`CGSSetWindowBackgroundBlurRadius`, a behind-window `NSVisualEffectView`, in this window or in one under it)
+    ///   never reaches the glass, though the window server is paid for it.
+    /// A layer that is not asked for is hidden, and costs nothing.
+    final class Layers: NSView {
+        private(set) var fill = NSBox()
+        private(set) var soft = (0..<Theme.blurLayers).map { _ in NSGlassEffectView() }
+        private let glass = Backdrop()
+
+        init() {
+            super.init(frame: .zero)
+            fill.boxType = .custom
+            fill.borderWidth = 0
+            fill.fillColor = .windowBackgroundColor
+            soft.forEach { $0.style = .clear }
+            for view in [fill] + soft + [glass] {
+                view.frame = bounds
+                view.autoresizingMask = [.width, .height]
+                addSubview(view)
+            }
+            set(blur: 0, transparency: 1)
+        }
+
+        @available(*, unavailable) required init?(coder _: NSCoder) { fatalError("not in a nib") }
+
+        func set(blur: Double, transparency: Double) {
+            func show(_ view: NSView, _ amount: Double) {
+                let amount = min(max(amount, 0), 1)
+                if view.alphaValue != amount { view.alphaValue = amount }
+                if view.isHidden != (amount == 0) { view.isHidden = amount == 0 }
+            }
+            show(fill, 1 - transparency)
+            // The setting's whole layers, and the next one as far in as what is left of it.
+            let layers = min(max(blur, 0), 1) * Double(soft.count)
+            for (index, view) in soft.enumerated() { show(view, layers - Double(index)) }
+        }
+    }
 
     final class Backdrop: NSGlassEffectView {
         override func viewDidMoveToWindow() {

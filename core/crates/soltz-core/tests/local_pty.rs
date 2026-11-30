@@ -80,3 +80,27 @@ async fn a_local_shell_names_the_process_in_front_in_its_terminal() {
     assert_ne!(busy, idle, "`sleep` is in front while it runs");
     shell.close().await.unwrap();
 }
+
+/// The pty holds about a kilobyte, and does not block: what does not fit at once is waited for, not dropped.
+#[tokio::test]
+async fn a_paste_larger_than_the_pty_holds_reaches_the_shell_whole() {
+    let sink = Arc::new(Recorder::default());
+    let shell = Core::new()
+        .open_local_shell(sink.clone(), 80, 24, None)
+        .await
+        .unwrap();
+
+    // Raw, so no line is too long for the terminal's line editing; the count is on a row of its own.
+    shell
+        .clone()
+        .write(b"stty raw -echo; head -c 300000 | wc -c | tr -d ' ' | sed 's/^/pasted=/'; stty sane; echo\n".to_vec())
+        .await
+        .unwrap();
+    tokio::time::sleep(std::time::Duration::from_millis(500)).await;
+    shell.clone().write(vec![b'x'; 300_000]).await.unwrap();
+    wait_for("the count", || on_screen(&sink, "pasted=300000")).await;
+
+    shell.clone().write(b"exit\n".to_vec()).await.unwrap();
+    wait_for("the close", || sink.closed().is_some()).await;
+    shell.close().await.unwrap();
+}
