@@ -139,6 +139,8 @@ final class Workspace {
     let agentSocket: URL?
     @ObservationIgnored var agentListener: NWListener?
     @ObservationIgnored var agentConnections: [ObjectIdentifier: NWConnection] = [:]
+    /// The agents on this Mac whose settings have Soltz's server (`AgentSetup`), as Settings shows them.
+    var agentsSetUp: [AgentSetup.Agent] = []
 
     /// A core keeping hosts, known hosts and the vault in `dataDir`, the vault's key in `keychain`.
     /// Without `dataDir` it runs sessions only and every storage call fails (tests).

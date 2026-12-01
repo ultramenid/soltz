@@ -121,7 +121,9 @@ struct SettingsView: View {
             } header: {
                 Text("Agents")
             } footer: {
-                Text("An agent on this Mac can run commands on the hosts that have a tab open here. It cannot connect to another host or read a saved login. So can any program run as you, while this is on.")
+                let given = workspace.agentsSetUp.map(\.rawValue).formatted(.list(type: .and))
+                Text("An agent on this Mac can run commands on the hosts that have a tab open here. It cannot connect to another host or read a saved login. So can any program run as you, while this is on."
+                    + (agents && !given.isEmpty ? " Added to \(given): start an agent again to use it." : ""))
             }
             Section {
                 Toggle("Check Automatically", isOn: $checksForUpdates)

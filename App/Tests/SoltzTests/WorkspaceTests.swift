@@ -64,6 +64,7 @@ import Testing
         }
         let hello = try await ask(#"{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-06-18"}}"#)
         #expect(hello?["id"] == 1 && hello?["result"]?["protocolVersion"] == "2025-06-18")
+        #expect(hello?["result"]?["instructions"]?.string?.contains("run_command") == true, "an agent is told to use it for a host the user names")
         #expect(try await ask(#"{"jsonrpc":"2.0","method":"notifications/initialized"}"#) == nil, "a notification is not answered")
         let modern = #""_meta":{"io.modelcontextprotocol/protocolVersion":"2026-07-28"}"#
         let found = try await ask(#"{"jsonrpc":"2.0","id":"d","method":"server/discover","params":{\#(modern)}}"#)
@@ -80,6 +81,18 @@ import Testing
         #expect(refused?["isError"] == true && refused?["content"]?.array?.first?["text"]?.string?.contains("not connected") == true)
         let reply = await workspace.agentReply(to: Data(call.utf8))
         #expect(reply?.contains(0x0A) == false, "one line: the newline after it ends the message")
+    }
+
+    @Test func anAgentReachesAHostByTheNameTheUserSaysNotOnlyTheSidebarsOwn() {
+        let hosts = [["Lakunastock", "bs000958@103.150.81.48", "103.150.81.48"], ["Lakuna Dev", "dev@10.0.0.2", "10.0.0.2"], ["db"]]
+        let match = { Workspace.agentMatches($0, hosts) }
+        #expect(match("Lakunastock") == [0] && match("lakuna-stock") == [0] && match("LAKUNA STOCK") == [0], "case, spaces and dashes aside")
+        #expect(match("103.150.81.48") == [0] && match("bs000958@103.150.81.48") == [0], "by its address, or its host alone")
+        #expect(match("lakunastock server") == [0], "a name with a word more")
+        #expect(match("stock") == [0], "a part only one name has")
+        #expect(match("lakuna") == [0, 1], "a part two names have: both, for the agent to ask which")
+        #expect(match("db") == [2] && match("d") == [], "short: the whole name or nothing")
+        #expect(match("prod") == [] && match("") == [])
     }
 
     @Test func aReopenedAgentComesBackToItsOwnConversationAndNothingOfAnIdIsTypedButAUUID() {

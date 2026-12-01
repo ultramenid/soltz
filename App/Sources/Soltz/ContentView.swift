@@ -118,7 +118,10 @@ private struct SettingsBridge: View {
                 NSApp.appearance = $1.appearance
                 SoltzTerminalModel.syncAppearance()
             }
-            .onChange(of: agents, initial: true) { workspace.serveAgents($1) }
+            .onChange(of: agents, initial: true) { old, on in
+                workspace.serveAgents(on)
+                workspace.setUpAgents(on, changed: old != on)
+            }
             .onChange(of: nextFont, initial: true) { old, next in
                 fontTask?.cancel()
                 if old == next || old.family != next.family || old.size != next.size {

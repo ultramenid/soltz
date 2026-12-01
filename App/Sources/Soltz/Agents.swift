@@ -20,16 +20,16 @@ extension Workspace {
     nonisolated static let agentTools: JSONValue = [
         [
             "name": "list_hosts",
-            "description": "The hosts connected in Soltz now, one a line: the name run_command takes, a tab, its address. A host that is not listed has no tab open in Soltz; only the user opens one.",
+            "description": "The user's SSH hosts in Soltz. Those connected now, one a line: the name run_command takes, a tab, its address. Then those saved but not connected, by name: only the user connects one, by opening a tab on it in Soltz.",
             "inputSchema": ["type": "object", "properties": [:]],
         ],
         [
             "name": "run_command",
-            "description": "Runs a shell command on a host connected in Soltz, over its SSH connection, and returns what it printed and its exit status. Every call is a new shell without a terminal: it takes no input, and a cd or a variable does not carry over to the next call.",
+            "description": "Runs a shell command on one of the user's hosts connected in Soltz, over its SSH connection, and returns what it printed and its exit status. Use it whenever the user names a host or server (\"use host X\", \"on X\"): never ssh to it yourself, the login is Soltz's. Every call is a new shell without a terminal: it takes no input, and a cd or a variable does not carry over to the next call.",
             "inputSchema": [
                 "type": "object",
                 "properties": [
-                    "host": ["type": "string", "description": "A name or an address from list_hosts."],
+                    "host": ["type": "string", "description": "The host's name as the user says it or list_hosts gives it (case, spaces and dashes do not matter), or its address."],
                     "command": ["type": "string", "description": "The command line, for the host's shell."],
                     "timeout_seconds": ["type": "integer", "description": "How long to wait for it to end: 60 unless given, 600 at most."],
                 ],
@@ -37,6 +37,10 @@ extension Workspace {
             ],
         ],
     ]
+
+    /// What an agent is told of this server when it starts, before any tool: that a host the user names is reached
+    /// through it. Without it an agent told "use host X" ran `ssh X`, which knows nothing of the hosts here.
+    nonisolated static let agentInstructions = "Soltz is the user's SSH client: their servers are open in it. When the user names a host or server (\"use host X to …\", \"check X\", \"on X\"), run commands there with run_command and that name; call list_hosts if unsure which hosts there are. Do not run ssh, scp or the like yourself: the logins are in Soltz, not in ~/.ssh. A host saved but not connected is the user's to connect, by opening a tab on it in Soltz; ask them to, then try again."
 
     // MARK: - The socket
 
@@ -74,6 +78,20 @@ extension Workspace {
             agentListener = listener
         } catch {
             failure = Failure(title: "Couldn’t Let Agents In", message: error.localizedDescription)
+        }
+    }
+
+    /// The agents on this Mac given the server or not (`AgentSetup`): when Settings' switch is turned, and at launch
+    /// while it is on (one installed since gets it too; off at launch, nothing is touched). Never in a test run,
+    /// whose agents are none of the user's.
+    func setUpAgents(_ on: Bool, changed: Bool) {
+        guard !(Smoke.requested || E2E.requested || Snapshot.requested), let socket = agentSocket?.path(percentEncoded: false) else { return }
+        let home = FileManager.default.homeDirectoryForCurrentUser
+        Task.detached(priority: .utility) { [weak self] in
+            let claude = AgentSetup.claudeCommand(home: home)
+            let set = on || changed ? AgentSetup.apply(on, socket: socket, home: home, claude: claude)
+                : AgentSetup.configured(home: home, claude: claude)
+            await MainActor.run { self?.agentsSetUp = set }
         }
     }
 
@@ -147,9 +165,11 @@ extension Workspace {
         case "initialize":
             let asked = params["protocolVersion"]?.string ?? ""
             let version = Self.agentHandshakes.contains(asked) ? asked : Self.agentHandshakes[0]
-            return ["protocolVersion": .string(version), "capabilities": capabilities, "serverInfo": Self.agentInfo]
+            return ["protocolVersion": .string(version), "capabilities": capabilities, "serverInfo": Self.agentInfo,
+                    "instructions": .string(Self.agentInstructions)]
         case "server/discover":
-            return ["supportedVersions": [.string(Self.agentProtocol)], "capabilities": capabilities, "ttlMs": 3_600_000, "cacheScope": "private"]
+            return ["supportedVersions": [.string(Self.agentProtocol)], "capabilities": capabilities,
+                    "instructions": .string(Self.agentInstructions), "ttlMs": 3_600_000, "cacheScope": "private"]
         case "ping":
             return [:]
         case "tools/list":
@@ -177,25 +197,78 @@ extension Workspace {
         .sorted { $0.name.localizedStandardCompare($1.name) == .orderedAscending }
     }
 
-    private func agentHostSnapshot() -> [(name: String, address: String, session: Session?)] {
-        agentHosts.map { ($0.name, $0.address, $0.via.coreSession) }
+    /// The hosts an agent may name: those connected now, and the saved ones that are not, with whether one of
+    /// those is on its way (a tab of it connecting or reconnecting). Names only of those: nothing of a login.
+    private func agentHostSnapshot() -> AgentHosts {
+        let connected = agentHosts.map { (name: $0.name, address: $0.address, session: $0.via.coreSession) }
+        let named = Set(connected.map(\.name))
+        let saved = connections.map(\.id).filter { !named.contains(name(of: $0)) }.map { key in
+            (name: name(of: key), coming: sessions.values.contains { $0.hostID == key && !$0.ended && !$0.isAttached })
+        }
+        return AgentHosts(connected: connected, saved: saved.sorted { $0.name.localizedStandardCompare($1.name) == .orderedAscending })
+    }
+
+    struct AgentHosts: Sendable {
+        var connected: [(name: String, address: String, session: Session?)]
+        var saved: [(name: String, coming: Bool)]
+
+        var listing: String {
+            var lines = connected.isEmpty ? ["No host is connected in Soltz now."] : connected.map { "\($0.name)\t\($0.address)" }
+            if !saved.isEmpty {
+                lines.append("\nSaved, not connected (the user connects one by opening a tab on it in Soltz):")
+                lines += saved.map { $0.coming ? "\($0.name)\t(connecting)" : $0.name }
+            }
+            return lines.joined(separator: "\n")
+        }
+    }
+
+    /// Which of `names` an agent meant by `asked`: those with the same letters and digits, case, spaces and dashes
+    /// aside ("lakuna stock" is Lakunastock), else those holding them or held by them ("lakuna", "lakunastock
+    /// server"), at three letters at least. An agent repeats a name as the user said it, not as the sidebar has it.
+    nonisolated static func agentMatches(_ asked: String, _ names: [[String]]) -> [Int] {
+        func fold(_ text: String) -> String { String(text.lowercased().unicodeScalars.filter(CharacterSet.alphanumerics.contains).map(Character.init)) }
+        let want = fold(asked)
+        guard !want.isEmpty else { return [] }
+        let folded = names.map { $0.map(fold).filter { !$0.isEmpty } }
+        let same = folded.indices.filter { folded[$0].contains(want) }
+        guard same.isEmpty, want.count >= 3 else { return same }
+        return folded.indices.filter { folded[$0].contains { $0.contains(want) || ($0.count >= 3 && want.contains($0)) } }
     }
 
     /// What a tool says, and whether that is a failure.
     nonisolated func agentCall(_ tool: String, _ arguments: JSONValue) async -> (text: String, failed: Bool) {
-        let hosts = await agentHostSnapshot()
-        let listing = hosts.isEmpty ? "No host is connected in Soltz. The user opens a tab on a host first."
-            : hosts.map { "\($0.name)\t\($0.address)" }.joined(separator: "\n")
+        var hosts = await agentHostSnapshot()
         switch tool {
         case "list_hosts":
-            return (listing, false)
+            return (hosts.listing, false)
         case "run_command":
             guard let host = arguments["host"]?.string, let command = arguments["command"]?.string, !command.isEmpty else {
                 return ("run_command takes a host and a command.", true)
             }
-            let named = hosts.first { [$0.name, $0.address].contains { $0.caseInsensitiveCompare(host) == .orderedSame } }
-            guard let via = named?.session else {
-                return ("“\(host)” is not connected in Soltz. Connected now:\n\(listing)", true)
+            func connected() -> [Int] {
+                // An address is matched as a whole, and by its host alone ("103.150.81.48" for "user@103.150.81.48").
+                Self.agentMatches(host, hosts.connected.map { [$0.name, $0.address, String($0.address.split(separator: "@").last ?? "")] })
+            }
+            var found = connected()
+            // A saved host on its way back (a tab reconnecting) is waited for a while: an agent's call then lands.
+            let coming = Self.agentMatches(host, hosts.saved.map { [$0.name] }).filter { hosts.saved[$0].coming }
+            if found.isEmpty, coming.count == 1 {
+                for _ in 0..<40 where found.isEmpty {
+                    try? await Task.sleep(for: .milliseconds(500))
+                    hosts = await agentHostSnapshot()
+                    found = connected()
+                }
+            }
+            guard found.count == 1, let via = hosts.connected[found[0]].session else {
+                if found.count > 1 {
+                    return ("“\(host)” could be any of: \(found.map { hosts.connected[$0].name }.joined(separator: ", ")). Call again with one of those names.", true)
+                }
+                let saved = Self.agentMatches(host, hosts.saved.map { [$0.name] })
+                if saved.count == 1 {
+                    let name = hosts.saved[saved[0]].name
+                    return ("“\(name)” is saved in Soltz but not connected\(hosts.saved[saved[0]].coming ? " yet (still connecting after 20 s)" : ""). Ask the user to open a tab on \(name) in Soltz, then call again.", true)
+                }
+                return ("“\(host)” is not connected in Soltz, and no saved host is called that.\n\(hosts.listing)", true)
             }
             var limit: UInt32 = 60
             if case .int(let seconds) = arguments["timeout_seconds"] { limit = UInt32(min(max(seconds, 1), 600)) }

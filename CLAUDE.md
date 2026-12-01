@@ -358,6 +358,25 @@ message a line, which is MCP's stdio framing, so the command an agent is given i
 channel beside the shell, a time limit, stdout kept to 256 KB). Both eras of the protocol are answered: `initialize`,
 and 2026-07-28's `server/discover` with the version in each request's `_meta`.
 
+An agent is told what the server is for as it starts (`agentInstructions`, MCP's `instructions`): a host the user
+names ("use host X to …") is reached with `run_command`, never with `ssh`, which knows nothing of the logins here.
+A host is found by the name the user says, not only the sidebar's (`agentMatches`: case, spaces and dashes aside,
+else a part only one name has); `list_hosts` names the saved hosts that are not connected too (names only), and a
+call for one is told to ask the user to open a tab on it. One reconnecting is waited for, 20 s at most.
+
+An agent loads tools from its own settings only, not from the terminal it runs in, so Settings' switch gives the
+server to the agents on this Mac and takes it back (`AgentSetup`): Claude Code by its own `claude mcp add|remove
+--scope user` (its file is written by every session of it), Codex's `[mcp_servers.soltz]` in `~/.codex/config.toml`,
+and `mcpServers.soltz` in Gemini CLI's `~/.gemini/settings.json`, Antigravity's `~/.gemini/config/mcp_config.json`,
+Cursor's `~/.cursor/mcp.json`, `mcp.soltz` (a local command in one list) in OpenCode's
+`~/.config/opencode/opencode.json`, and `mcpServers.soltz` in Pi's `~/.pi/agent/mcp.json`, Droid's `~/.factory/mcp.json`,
+Windsurf's `~/.codeium/windsurf/mcp_config.json` and Copilot CLI's `~/.copilot/mcp-config.json`, `servers.soltz` in VS
+Code's `~/Library/Application Support/Code/User/mcp.json` (`Agent.server`: each agent's own shape). Zed's settings
+(JSON with comments) and Continue's (YAML) are not written: Soltz would lose what it cannot read back. Only that entry is written or removed; a file that does not read as its kind is
+left alone, and none is made where the agent's own folder is not. The switch does it, and so does each launch
+while it is on, for an agent that lacks it (one installed since): an agent that has it is not touched, and a launch
+with the switch off touches nothing. Never a test run (`AgentSetupTests` use a home folder of their own).
+
 Check a change with `sh scripts/e2e.sh` (its Agents step sends a tool call through `nc -U` to the throwaway sshd).
 
 ## Updates
@@ -391,7 +410,8 @@ These came out of a security audit; keep them when changing the code they cover.
 - **Clipboard**: a terminal program asks before writing it; reading it is refused (`SoltzTerminalModel.confirm`).
 - **Test harnesses** (`--smoke`, `--e2e`, `--snapshot`) are never in `build/Soltz.app`.
 - **Channels**: every channel a server tries to open that was not asked for is refused (`refuse` in `client.rs`).
-- **Agents**: off unless the user turns it on. A Unix socket of mode 600, never a TCP port (a web page reaches
+- **Agents**: off unless the user turns it on, and turning it on is what puts it in the agents' settings, its own
+  entry only (`AgentSetup`); off takes it out. A Unix socket of mode 600, never a TCP port (a web page reaches
   those). An agent's command goes only to a host with a session connected now: the server opens no connection,
   answers no host-key question and reads nothing from the vault. No command or output of it is logged.
 - **Build**: hardened runtime, `--locked` cargo builds, the terminal's library built from Ghostty's source at one
