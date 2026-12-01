@@ -245,30 +245,34 @@ extension Workspace {
             guard let host = arguments["host"]?.string, let command = arguments["command"]?.string, !command.isEmpty else {
                 return ("run_command takes a host and a command.", true)
             }
-            func connected() -> [Int] {
-                // An address is matched as a whole, and by its host alone ("103.150.81.48" for "user@103.150.81.48").
-                Self.agentMatches(host, hosts.connected.map { [$0.name, $0.address, String($0.address.split(separator: "@").last ?? "")] })
+            // Connected and saved hosts are matched as one list, so a name that is a saved host's own is that host and
+            // never a connected one that only holds it: "db" not connected is not "db-prod" connected. An address is
+            // matched as a whole and by its host alone ("103.150.81.48" for "user@103.150.81.48").
+            func match() -> [Int] {
+                Self.agentMatches(host, hosts.connected.map { [$0.name, $0.address, String($0.address.split(separator: "@").last ?? "")] }
+                    + hosts.saved.map { [$0.name] })
             }
-            var found = connected()
-            // A saved host on its way back (a tab reconnecting) is waited for a while: an agent's call then lands.
-            let coming = Self.agentMatches(host, hosts.saved.map { [$0.name] }).filter { hosts.saved[$0].coming }
-            if found.isEmpty, coming.count == 1 {
-                for _ in 0..<40 where found.isEmpty {
+            func name(_ index: Int) -> String {
+                index < hosts.connected.count ? hosts.connected[index].name : hosts.saved[index - hosts.connected.count].name
+            }
+            var found = match()
+            // The one host meant, saved and on its way back (a tab reconnecting): waited for a while, so the call lands.
+            if found.count == 1, found[0] >= hosts.connected.count, hosts.saved[found[0] - hosts.connected.count].coming {
+                let meant = name(found[0])
+                for _ in 0..<40 where !hosts.connected.contains(where: { $0.name == meant }) {
                     try? await Task.sleep(for: .milliseconds(500))
                     hosts = await agentHostSnapshot()
-                    found = connected()
                 }
+                found = match()
             }
-            guard found.count == 1, let via = hosts.connected[found[0]].session else {
-                if found.count > 1 {
-                    return ("“\(host)” could be any of: \(found.map { hosts.connected[$0].name }.joined(separator: ", ")). Call again with one of those names.", true)
-                }
-                let saved = Self.agentMatches(host, hosts.saved.map { [$0.name] })
-                if saved.count == 1 {
-                    let name = hosts.saved[saved[0]].name
-                    return ("“\(name)” is saved in Soltz but not connected\(hosts.saved[saved[0]].coming ? " yet (still connecting after 20 s)" : ""). Ask the user to open a tab on \(name) in Soltz, then call again.", true)
-                }
-                return ("“\(host)” is not connected in Soltz, and no saved host is called that.\n\(hosts.listing)", true)
+            guard found.count == 1 else {
+                if found.isEmpty { return ("“\(host)” is not connected in Soltz, and no saved host is called that.\n\(hosts.listing)", true) }
+                return ("“\(host)” could be any of: \(found.map(name).joined(separator: ", ")). Call again with one of those names.", true)
+            }
+            guard found[0] < hosts.connected.count, let via = hosts.connected[found[0]].session else {
+                let meant = name(found[0])
+                let coming = found[0] >= hosts.connected.count && hosts.saved[found[0] - hosts.connected.count].coming
+                return ("“\(meant)” is saved in Soltz but not connected\(coming ? " yet (still connecting after 20 s)" : ""). Ask the user to open a tab on \(meant) in Soltz, then call again.", true)
             }
             var limit: UInt32 = 60
             if case .int(let seconds) = arguments["timeout_seconds"] { limit = UInt32(min(max(seconds, 1), 600)) }

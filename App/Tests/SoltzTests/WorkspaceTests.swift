@@ -93,6 +93,9 @@ import Testing
         #expect(match("lakuna") == [0, 1], "a part two names have: both, for the agent to ask which")
         #expect(match("db") == [2] && match("d") == [], "short: the whole name or nothing")
         #expect(match("prod") == [] && match("") == [])
+        // Connected and saved hosts are one list (`agentCall`): a saved host's own name is that host, not a connected
+        // one holding it, so a command meant for "db" never runs on "db-prod".
+        #expect(Workspace.agentMatches("db", [["db-prod", "root@10.0.0.9", "10.0.0.9"], ["db"]]) == [1])
     }
 
     @Test func aReopenedAgentComesBackToItsOwnConversationAndNothingOfAnIdIsTypedButAUUID() {
