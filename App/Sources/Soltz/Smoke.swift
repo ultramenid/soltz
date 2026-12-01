@@ -764,6 +764,17 @@ enum Smoke {
         workspace.closeAll()
         check("⇧⌘+ with no tab on screen opens a local terminal", press("+", 24, [.command, .shift]) && workspace.layout.splitTabs.count == 1, "")
         workspace.closeAll()
+        // ⌘ and a number: that tab of the strip, ⌘9 the last; typed with the keys in a terminal, as they mostly are.
+        for _ in 0..<3 { workspace.newLocalTerminal() }
+        let strip = workspace.tabs.map(\.id)
+        let second = press("2", 19, .command)
+        let onSecond = await wait { workspace.layout.activeSplitTabId == strip[1] }
+        let last = press("9", 25, .command)
+        let onLast = await wait { workspace.layout.activeSplitTabId == strip.last }
+        check("⌘2 shows the strip's second tab and ⌘9 its last, from a terminal with the keys",
+              strip.count == 3 && second && onSecond && last && onLast,
+              "taken \(second) \(last), on second \(onSecond), on last \(onLast)")
+        workspace.closeAll()
     }
 
     /// Every table in the app's windows (the panes are SwiftUI `Table`s).

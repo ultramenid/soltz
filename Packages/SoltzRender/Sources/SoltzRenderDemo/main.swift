@@ -1,0 +1,218 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+// The prototype renderer in a window of its own, with the user's shell in it:
+//   SoltzRenderDemo                 the shell ($SHELL), on glass
+//   SoltzRenderDemo --shot out.png  one frame of sample text as a picture, no window; with --font Menlo,
+//                                   --line-height 1.4 and --preedit にほん for the picture to have them
+//                                   --shine 0.5 shows the light of a copy half way across; --bytes file draws what a program wrote (recorded with `script`) instead
+//   SoltzRenderDemo --bench         what putting a frame together costs
+//   SoltzRenderDemo --behind        the shell's window shown without taking the keys: for a measurement
+//   SoltzRenderDemo --for 10        quits after ten seconds and prints the frames it presented and skipped
+import AppKit
+import Darwin
+import SoltzRender
+import SoltzVT
+
+/// A process on a pseudo-terminal.
+// The other engine's demo has one of these too (Packages/SoltzTerminal, LocalPTY); the two demos go when the engines
+// change places, so they share nothing meanwhile.
+final class Shell: Sendable {
+    let master: Int32
+    let pid: pid_t
+
+    init?(path: String) {
+        var master: Int32 = -1, slave: Int32 = -1
+        guard openpty(&master, &slave, nil, nil, nil) == 0 else { return nil }
+        defer { close(slave) }
+        var actions: posix_spawn_file_actions_t?
+        posix_spawn_file_actions_init(&actions)
+        defer { posix_spawn_file_actions_destroy(&actions) }
+        // Opened after setsid, so it becomes the shell's controlling terminal.
+        posix_spawn_file_actions_addopen(&actions, 0, String(cString: ptsname(master)), O_RDWR, 0)
+        posix_spawn_file_actions_adddup2(&actions, 0, 1)
+        posix_spawn_file_actions_adddup2(&actions, 0, 2)
+        posix_spawn_file_actions_addclose(&actions, master)
+        var attributes: posix_spawnattr_t?
+        posix_spawnattr_init(&attributes)
+        defer { posix_spawnattr_destroy(&attributes) }
+        posix_spawnattr_setflags(&attributes, Int16(POSIX_SPAWN_SETSID))
+        var environment = ProcessInfo.processInfo.environment
+        environment["TERM"] = "xterm-256color"
+        let arguments = [strdup("-" + (path as NSString).lastPathComponent), nil]
+        let variables = environment.map { strdup("\($0.key)=\($0.value)") } + [nil]
+        defer { (arguments + variables).forEach { free($0) } }
+        var pid: pid_t = 0
+        guard posix_spawn(&pid, path, &actions, &attributes, arguments, variables) == 0 else { close(master); return nil }
+        (self.master, self.pid) = (master, pid)
+    }
+
+    func read(_ output: @escaping @Sendable (Data) -> Void, end: @escaping @Sendable () -> Void) {
+        Thread.detachNewThread { [master] in
+            var buffer = [UInt8](repeating: 0, count: 65536)
+            while case let count = Darwin.read(master, &buffer, buffer.count), count > 0 { output(Data(buffer[0 ..< count])) }
+            end()
+        }
+    }
+
+    func write(_ data: Data) {
+        data.withUnsafeBytes { bytes in
+            var sent = 0
+            while sent < bytes.count {
+                let count = Darwin.write(master, bytes.baseAddress! + sent, bytes.count - sent)
+                if count < 0, errno == EINTR { continue }
+                if count <= 0 { return }
+                sent += count
+            }
+        }
+    }
+
+    func resize(columns: Int, rows: Int, width: Int, height: Int) {
+        var size = winsize(ws_row: UInt16(clamping: rows), ws_col: UInt16(clamping: columns),
+                           ws_xpixel: UInt16(clamping: width), ws_ypixel: UInt16(clamping: height))
+        _ = ioctl(master, TIOCSWINSZ, &size)
+    }
+}
+
+/// What follows a flag on the command line.
+func argument(_ flag: String) -> String? {
+    CommandLine.arguments.firstIndex(of: flag).flatMap { $0 + 1 < CommandLine.arguments.count ? CommandLine.arguments[$0 + 1] : nil }
+}
+
+let fontName = argument("--font")
+let lineHeight = argument("--line-height").flatMap(Double.init) ?? 1
+
+// With graphemes kept together (mode 2027), as the shipped engine has them: a flag is one cell's, not two letters.
+let sample = "\u{1b}[?2027hdeploy@prod-web-01 $ \u{1b}[1muptime\u{1b}[0m\r\n10:44 up 41 days, load average: 0.42\r\n"
+    + "\u{1b}[2mRead nginx.conf, 2 files\u{1b}[0m  \u{1b}[3mitalic fjord\u{1b}[0m|  \u{1b}[1;3mbold italic\u{1b}[0m  \u{1b}[9mstruck\u{1b}[0m  \u{1b}[53moverlined\u{1b}[0m  \u{1b}[7minverse\u{1b}[0m\r\n"
+    + "\u{1b}[4munderlined\u{1b}[0m  \u{1b}[4:2mdouble\u{1b}[0m  \u{1b}[4:3;58;2;255;80;80mcurly, in red\u{1b}[0m  \u{1b}[4:4mdotted\u{1b}[0m  \u{1b}[4:5mdashed\u{1b}[0m  \u{1b}[4m日本\u{1b}[0m\r\n"
+    + (0 ..< 16).map { "\u{1b}[48;5;\($0)m  " }.joined() + "\u{1b}[0m \u{1b}[44m日本語\u{1b}[0m \u{1b}[7m한국어\u{1b}[0m\r\n"
+    + "\u{1b}[31mred \u{1b}[32mgreen \u{1b}[33myellow \u{1b}[34mblue \u{1b}[35mmagenta \u{1b}[36mcyan\u{1b}[0m \u{1b}[38;2;255;128;0mtruecolor\u{1b}[0m\r\n"
+    + "┌──────┬──────┐ ┏━━━━━┳━━━━━┓ ╔═════╦═════╗ ╭──────────╮ ░▒▓█ ▁▂▃▄▅▆▇█ ▀▄▌▐\r\n"
+    + "│ box  │ join │ ┃heavy┃     ┃ ║ two ║     ║ │ rounded  │ ▏▎▍▌▋▊▉█ ▖▗▘▙▚▛▜▝▞▟\r\n"
+    + "├──────┼──────┤ ┣━━━━━╋━━━━━┫ ╠═════╬═════╣ │ ┄┄┄ ╌╌╌  │ ╱╲╳ ╒╤╕ ╓╥╖ ┍┯┑ ┎┰┒\r\n"
+    + "└──────┴──────┘ ┗━━━━━┻━━━━━┛ ╚═════╩═════╝ ╰──────────╯ ┆ ┊ ╞╪╡ ╟╫╢ ┝┿┥ ┠╂┨\r\n"
+    + "⏺ ▰▰▰▱▱▱ ■□▪▫ ● ◐ ◼◻ ✳ → λ é ñ 日本語 한국어 🙂 👍🏽 🇮🇩 \u{1b}[2m🙂 dimmed\u{1b}[0m\r\n"
+    // The cursor, a block, back over the i.
+    + "$ vim\u{1b}[2D"
+
+if CommandLine.arguments.contains("--bench") {
+    // What a launch pays once (`warm`), what each pane then pays for its renderer, and what `prepare` costs, which
+    // is all of a frame that is the processor's: a line changed, then every line.
+    func milliseconds(_ work: () -> Void) -> Double {
+        let start = DispatchTime.now().uptimeNanoseconds
+        work()
+        return Double(DispatchTime.now().uptimeNanoseconds - start) / 1_000_000
+    }
+    print("shaders compiled:", milliseconds { TerminalRenderer.warm() }, "ms")
+    var first: TerminalRenderer?
+    print("the first renderer:", milliseconds { first = TerminalRenderer() }, "ms, a second:", milliseconds { _ = TerminalRenderer() }, "ms")
+    guard let terminal = VTTerminal(columns: 120, rows: 40), let frame = VTFrame(), let renderer = first else {
+        fatalError("no terminal or no renderer")
+    }
+    let line = (0 ..< 12).map { "\u{1b}[3\($0 % 8)mword\($0) \u{1b}[0m" }.joined()
+    for _ in 0 ..< 40 { terminal.write(Data((line + "\r\n").utf8)) }
+    func measure(_ name: String, _ output: (Int) -> String) {
+        var spent: UInt64 = 0
+        let rounds = 3000
+        for round in 0 ..< rounds {
+            terminal.write(Data(output(round).utf8))
+            let dirty = frame.update(from: terminal)
+            let start = DispatchTime.now().uptimeNanoseconds
+            renderer.prepare(frame, dirty: dirty)
+            spent += DispatchTime.now().uptimeNanoseconds - start
+            frame.clean()
+        }
+        print(name, Double(spent) / Double(rounds) / 1000, "µs a frame")
+    }
+    measure("one line changed:", { "\r\u{1b}[2K\u{1b}[32mline \($0)\u{1b}[0m of output, as an agent prints" })
+    measure("every line changed:", { "line \($0) " + line + "\r\n" })
+    exit(0)
+}
+
+if let path = argument("--shot") {
+    // What a real program wrote, recorded (`script -q bytes vim …`), in place of the sample: 80 by 24, as recorded.
+    let recorded = argument("--bytes").flatMap { FileManager.default.contents(atPath: $0) }
+    let rows = recorded == nil ? sample.split(separator: "\r\n").count : 24
+    guard let terminal = VTTerminal(columns: 80, rows: UInt16(rows)), let frame = VTFrame(),
+          let renderer = TerminalRenderer(fontName: fontName, lineHeight: lineHeight) else {
+        fatalError("no terminal or no renderer")
+    }
+    terminal.write(recorded ?? Data(sample.utf8))
+    renderer.preedit = argument("--preedit") ?? ""
+    // --shine 0.5: everything selected, and the light a copy sends across it half way over.
+    if let shine = argument("--shine").flatMap(Float.init) {
+        terminal.selectAll()
+        renderer.selection = (VTColor(red: 10, green: 96, blue: 255), VTColor(red: 255, green: 255, blue: 255)) // as the app's, in dark
+        renderer.shine = shine
+    }
+    renderer.prepare(frame, dirty: frame.update(from: terminal))
+    // Over a dark grey, as a pane's glass is, so the picture can be read.
+    guard let image = renderer.image(width: Int(renderer.cell.width) * 80, height: Int(renderer.cell.height) * rows,
+                                     over: MTLClearColor(red: 0.16, green: 0.16, blue: 0.18, alpha: 1)),
+          let png = NSBitmapImageRep(cgImage: image).representation(using: .png, properties: [:]) else { fatalError("no picture") }
+    try png.write(to: URL(fileURLWithPath: path))
+    exit(0)
+}
+
+final class Quitting: NSObject, NSApplicationDelegate {
+    func applicationShouldTerminateAfterLastWindowClosed(_: NSApplication) -> Bool { true }
+}
+
+MainActor.assumeIsolated {
+    let app = NSApplication.shared
+    let delegate = Quitting()
+    app.delegate = delegate
+    // Behind, it may not be put in front at all: a regular app is when it starts, whatever it asks for.
+    app.setActivationPolicy(CommandLine.arguments.contains("--behind") ? .prohibited : .regular)
+    Thread.detachNewThread { TerminalRenderer.warm() } // the shaders, while the window is made
+    guard let surface = TerminalSurface(), let shell = Shell(path: ProcessInfo.processInfo.environment["SHELL"] ?? "/bin/zsh") else {
+        fatalError("no surface or no shell")
+    }
+    let window = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 800, height: 500),
+                          styleMask: [.titled, .closable, .resizable, .fullSizeContentView], backing: .buffered, defer: false)
+    window.title = "Soltz Render"
+    window.isOpaque = false
+    window.backgroundColor = .clear
+    window.isReleasedWhenClosed = false
+    let glass = NSGlassEffectView()
+    let content = NSView()
+    surface.translatesAutoresizingMaskIntoConstraints = false
+    content.addSubview(surface)
+    glass.contentView = content
+    window.contentView = glass
+    NSLayoutConstraint.activate([
+        surface.topAnchor.constraint(equalTo: content.safeAreaLayoutGuide.topAnchor),
+        surface.bottomAnchor.constraint(equalTo: content.bottomAnchor, constant: -8),
+        surface.leadingAnchor.constraint(equalTo: content.leadingAnchor, constant: 8),
+        surface.trailingAnchor.constraint(equalTo: content.trailingAnchor, constant: -8),
+    ])
+    // Written from a queue of its own: an answer comes on the thread that reads the shell, and a shell that asks
+    // and does not read would stop it there, and so itself.
+    let typed = DispatchQueue(label: "typed")
+    surface.onInput = { bytes in typed.async { shell.write(bytes) } }
+    surface.onResize = { shell.resize(columns: $0, rows: $1, width: $2, height: $3) }
+    // Lines pasted into a program that takes each as typed are the user's to allow.
+    surface.onUnsafePaste = { text, paste in
+        let alert = NSAlert()
+        alert.messageText = "Paste This Text?"
+        alert.informativeText = text
+        alert.addButton(withTitle: "Cancel")
+        alert.addButton(withTitle: "Paste")
+        alert.beginSheetModal(for: window) { if $0 == .alertSecondButtonReturn { paste() } }
+    }
+    shell.read({ surface.feed($0) }, end: { DispatchQueue.main.async { NSApp.terminate(nil) } })
+    window.center()
+    if let seconds = argument("--for").flatMap(Double.init) {
+        DispatchQueue.main.asyncAfter(deadline: .now() + seconds) {
+            print("frames presented \(surface.framesDrawn), skipped \(surface.framesSkipped), bands presented \(surface.bandsPresented) of \(surface.rows / 8 + 1) a frame")
+            exit(0)
+        }
+    }
+    if CommandLine.arguments.contains("--behind") {
+        window.orderFrontRegardless()
+    } else {
+        window.makeKeyAndOrderFront(nil)
+        window.makeFirstResponder(surface)
+        app.activate()
+    }
+    withExtendedLifetime(delegate) { app.run() }
+}

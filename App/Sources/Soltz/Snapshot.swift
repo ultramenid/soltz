@@ -25,8 +25,8 @@ enum Snapshot {
 
     nonisolated static func startWatchdog() {
         Thread.detachNewThread {
-            Thread.sleep(forTimeInterval: 90)
-            print("[FAIL] watchdog: snapshot run did not finish within 90 s")
+            Thread.sleep(forTimeInterval: 150) // the captures, and the half minute the window server is measured for
+            print("[FAIL] watchdog: snapshot run did not finish within 150 s")
             exit(1)
         }
     }
@@ -158,9 +158,11 @@ enum Snapshot {
         let logs = stands.first
         await stand("◐ Rebuild the app image", "~/app", "deploy@prod-web-01 $ docker ps\\napp-1   Up 3 days\\nredis   Up 41 days\\n", .right)
         if let logs { workspace.activatePane(of: logs.id) }
-        await stand("◐ Tune the upstream timeouts", "~", "deploy@prod-web-01 $ uptime\\n10:44 up 41 days, load average: 0.42\\n\\033[2mRead nginx.conf, 2 files · 15s\\033[0m\\n\\033[90m# proxy_read_timeout 60s -> 90s\\033[0m\\n", .below)
+        await stand("◐ Tune the upstream timeouts", "~", "deploy@prod-web-01 $ uptime\\n10:44 up 41 days, load average: 0.42\\n⏺ \\033[2mRead nginx.conf, 2 files · 15s\\033[0m\\n\\033[90m# proxy_read_timeout 60s -> 90s\\033[0m\\n5h ▱▱▱▱▱▱▱▱▱▱ 1%% 7d ▰▰▰▱▱▱▱▱▱▱ 26%%\\n", .below)
         let first = workspace.layout.activeSplitTabId
         await stand("✳ Review the deploy script", "~", "deploy@prod-web-01 $ \\n", .tab)
+        // Which agent each is: its glyph is its mark. The first is left unknown, and keeps the sparkle.
+        for (session, program) in zip(stands.dropFirst(2), ["claude", "codex"]) { session.program = program }
         if let first { workspace.layout.renameSplitTab(first, "deploy") }
         if stands.count > 1 { stands[1].sink.output(data: Data([7])) } // its agent asks, in a pane without the keys
         // The active pane reads as a connected persistent session in the bottom bar.
@@ -176,6 +178,18 @@ enum Snapshot {
         workspace.live[web] = [LiveSession(sessionId: "soltz-elsewhere", clients: 1, created: UInt64(Date.now.timeIntervalSince1970) - 7200,
                                            cwd: "/srv/releases")]
         await save("workspace", window, wait: 1.5)
+        // What an agent's mark at work costs the window server, beside the same window standing still: twice each.
+        if stands.count > 3 {
+            var shares: [String] = []
+            for _ in 0..<2 {
+                for (name, glyph) in [("a mark at work", "◐"), ("still", "✳")] {
+                    stands[3].titled("\(glyph) Review the deploy script")
+                    try? await Task.sleep(for: .seconds(1))
+                    if let share = await windowServer(over: 4) { shares.append("\(name) \(share)") }
+                }
+            }
+            print("[INFO] window server, % of a core: \(shares.joined(separator: ", "))")
+        }
         // A host closed over the session that has the keys: the pill is on the host, not on the first row.
         UserDefaults.standard.set(web, forKey: "homeCollapsedGroups")
         await save("host-closed", window)
@@ -495,6 +509,22 @@ enum Snapshot {
             context.draw(image, in: CGRect(x: (i % columns) * width, y: (rows - 1 - i / columns) * height, width: width, height: height))
         }
         if let sheet = context.makeImage() { write(name, sheet) }
+    }
+
+    /// The window server's share of a processor over `seconds`, as `top` has it: what this window costs to put on
+    /// screen is spent there, not in the app. A mark that faded at the display's rate cost a third of a core for as
+    /// long as an agent worked, while the app itself used a fiftieth. Every other window's work is in the number too:
+    /// read it beside the same window standing still.
+    private static func windowServer(over seconds: Int) async -> Double? {
+        await Task.detached {
+            let top = Process(), out = Pipe()
+            top.executableURL = URL(filePath: "/usr/bin/top")
+            top.arguments = ["-l", "2", "-s", "\(seconds)", "-stats", "command,cpu"] // the first sample is since boot
+            top.standardOutput = out
+            guard (try? top.run()) != nil else { return nil }
+            let lines = String(decoding: out.fileHandleForReading.readDataToEndOfFile(), as: UTF8.self).split(separator: "\n")
+            return lines.last { $0.hasPrefix("WindowServer") }?.split(separator: " ").last.flatMap { Double($0) }
+        }.value
     }
 
     /// How the main thread kept up with a transition: each pass of its run loop in the half second after `change`. A

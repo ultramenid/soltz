@@ -1,5 +1,7 @@
 pub mod flatpak;
 pub mod session;
+#[cfg(target_os = "macos")]
+pub mod shells;
 
 /// A shell as found on disk, and the file it resolves to once symlinks are followed.
 #[derive(Debug, Clone, PartialEq, Eq)]

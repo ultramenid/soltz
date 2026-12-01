@@ -34,7 +34,9 @@ import Testing
         #expect(delays.allSatisfy { $0 <= .seconds(10) }, "no single fast delay exceeds 10s")
         #expect(delays.reduce(.zero, +) >= .seconds(180), "fast phase spans at least ~3 minutes")
         #expect(Backoff.retryDelay(delays.count) == .seconds(30), "past the fast phase, retries slow down instead of stopping")
-        #expect(Backoff.retryDelay(delays.count + 500) == .seconds(30), "the slow phase has no end")
+        #expect((1...4).map { Backoff.retryDelay(delays.count + $0) } == [.seconds(60), .seconds(120), .seconds(240), .seconds(300)],
+                "each slow wait is twice the last, up to five minutes")
+        #expect(Backoff.retryDelay(delays.count + 500) == .seconds(300), "the slow phase has no end")
     }
 
     @Test func aSuccessfulAttemptConnects() async {
@@ -82,7 +84,7 @@ import Testing
         guard case .connected = await loop.run() else { Issue.record("gave up"); return }
         #expect(loop.attempts == failures + 1, "never stops on a transient failure")
         #expect(loop.waits.firstIndex(of: .slow) == Backoff.fastDelays.count, "slows down only after the fast phase")
-        #expect(loop.slept.suffix(20).allSatisfy { $0 == .seconds(30) })
+        #expect(loop.slept.suffix(16).allSatisfy { $0 == .seconds(300) })
     }
 
     @Test func offlineItWaitsWithoutAttempting() async {

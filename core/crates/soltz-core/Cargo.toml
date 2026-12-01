@@ -24,6 +24,11 @@ name = "uniffi-bindgen-swift"
 path = "uniffi-bindgen-swift.rs"
 required-features = ["bindgen"]
 
+# The helper local shells are started by (src/local/shells.rs), bundled as Contents/Helpers/Soltz Shells.app.
+[[bin]]
+name = "soltz-shells"
+path = "src/bin/soltz-shells.rs"
+
 [features]
 bindgen = ["uniffi/cli", "uniffi/cargo-metadata"]
 
@@ -44,6 +49,7 @@ chrono = { version = "0.4", features = ["serde"] }
 # Soltz never uses, and the guard panics instead (see dirs-guard/src/lib.rs).
 dirs = { package = "soltz-dirs-guard", path = "dirs-guard" }
 portable-pty = "0.9"
+anyhow = "1" # the error type of portable-pty's traits, which shells.rs implements
 futures-util = { version = "0.3", default-features = false, features = ["std"] }
 sha2 = "0.10"
 base64 = "0.22"

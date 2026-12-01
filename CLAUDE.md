@@ -71,6 +71,7 @@ Swift packages in `Packages/`.
 - **From the keyboard**: ⇧⌘ with an arrow opens a new pane on that side of the active one (the Shell menu; ⌘D and
   ⇧⌘D stay for right and below), and ⇧⌘+ asks what "+" asks (`Workspace.askNewTab`: an AppKit menu over "+", as a
   SwiftUI `Menu` cannot be opened by code). A text field keeps ⇧⌘ with an arrow for its selection (`handleKey`).
+  ⌘1 to ⌘8 show that tab of the strip, ⌘9 the last (`Workspace.selectTab(number:)`, Window › Show Tab).
 - **When a drag does nothing, read what it did**: `log show --last 10m --predicate 'subsystem == "app.soltz"'`
   (`Workspace.drags`: kinds and outcomes, no names).
 - **A new pane or tab opens in the folder of the one it was opened from**: an SSH session by `initialCwd`, a local
@@ -79,7 +80,13 @@ Swift packages in `Packages/`.
 - **An agent in a shell shows as a mark, not as the glyph in its title** (`TerminalSession.titled`, `agent`,
   `AgentMark`): a spinner's frame before the title is working, `✳` waiting; the terminal's bell or notification in a
   pane without the keys is asking, until that pane has them (`SoltzTerminalModel.onAttention`). On the pane's header,
-  its tab and its sidebar row.
+  its tab and its sidebar row. The mark is a sparkle, in the tint at work and quiet while waiting, an orange question
+  when asking, and it stands still: for every frame of a mark that moves the window server puts the whole window
+  together again, and a pane shows its agent at work itself.
+  Where the app knows which agent it is, the agent's own glyph is the mark in place of the sparkle, in the same
+  colours (`TerminalSession.program`, `AgentGlyph`: simple-icons' outlines, CC0). It knows in a local pane, by the
+  program in front when the mark first shows (`Front.agent`); on a host, or for an agent with no glyph here, the
+  sparkle stays. Asking is the question, whoever asks.
 - **The user is notified of an agent that stops or calls** (`Notices.swift`, `Workspace.watchAgent`, `notice`): the
   system's notification when its title's mark leaves working and stays off it for `noticeSettle`, and at once for
   its bell or a notification of its own (OSC 9, OSC 777: `SoltzTerminalModel.onCall`, with what it says), unless the
@@ -160,7 +167,10 @@ Rules:
   - What holds a terminal or a file list arrives by fading only (`Theme.paneArrival`): a scale gave the AppKit view
     a new size on every frame.
   - A terminal keeps its size while its pane glides (maximize, split, close) and takes the new one when the pane
-    has stood still (`ClickObserving.Host.setFrameSize`); what follows the pointer still resizes it live.
+    has stood still (`ClickObserving.Host.setFrameSize`). So it does while a divider or the window's edge is
+    dragged (`SoltzTerminalView.Host.setFrameSize`), and that one is not for the frames: a shell draws its prompt
+    again for every size it is told, and one drawn for a size the terminal has left by then wraps and stays. A
+    prompt with the time at its right was left in the scrollback for each column of a drag.
   - Every tab's panes stay in the window, the other tabs' unseen (`PaneTreeView`, `PaneFrame.hidden`): changing tab
     is a fade, not panes built and taken down. An unseen pane's terminal draws nothing (`SoltzTerminalModel.isShown`),
     is hidden from AppKit and has no `PaneDrop`: AppKit offers a drag to a view whatever SwiftUI shows of it. It
@@ -169,17 +179,23 @@ Rules:
     shown.
   - Text does not change weight or colour inside an animation (`.animation(nil, value:)`, as on `TabChip`): SwiftUI
     draws such text again on the CPU for every frame and waits on the window server each time.
-  - What animates for as long as a state lasts runs in Core Animation (`Breathing`, the agent mark), and the
-    system's slide of a sheet is skipped (`SheetCards.init`): the sheet is clear, so only the wait was seen.
+  - Nothing animates for as long as a state lasts (the agent's mark breathed once, in Core Animation, and cost the
+    window server a third of a core while it did), and the system's slide of a sheet is skipped (`SheetCards.init`): the sheet is clear, so only the wait was seen.
+  - What confirms something done is over in a third of a second, as Rex's is: a light across the selection that was
+    copied (`TerminalSurface.shine`, `TerminalRenderer.shine`: the view draws frames for as long as it crosses and
+    none after), and one bounce of an agent's mark as it starts or stops asking (`AgentMark`). Neither under Reduce
+    Motion.
 - **Form inputs**: a grouped `Form`'s own rows (`TextField("Label", text:, prompt:)`): label left, value typed at
   the right, no box. Never `.roundedBorder`: it paints a black box on the glass.
 - **Text boxes** (`TextEditor`): `.scrollContentBackground(.hidden)` plus `.background(.fill.quaternary, in: ...)`.
 
 - **Terminal text is read on glass**, which is lighter than the dark palette's background: dimmed text keeps three
-  quarters of its colour (`faint-opacity`, `SoltzTerminalModel.faint`), the dark palette's grey is lighter than
-  Afterglow's (`darkGrey`), and a pane without the keys is dimmed no further than `Theme.paneUnfocused`, 0.7: the
-  two dimmings multiply. Not `minimum-contrast`: with a clear background Ghostty measures against black, turns what
-  fails pure white, and in light turns all text white. The workspace capture has dimmed and grey lines to look at.
+  quarters of its colour (`TerminalRenderer.faint`), the dark palette's grey is lighter than Afterglow's
+  (`SoltzTerminalModel.dark`), and a pane without the keys is dimmed no further than `Theme.paneUnfocused`, 0.7: the
+  two dimmings multiply. The workspace capture has dimmed and grey lines to look at.
+- **Geometric shapes are Menlo's** (U+25A0 to U+25FF, `GlyphAtlas.shapes`): the built-in font lacks some, and what
+  stands in for those is as wide as it likes, so a bar of `▱` came out two cells wide. The workspace capture has a
+  bar under a `⏺` to look at.
 
 ## Checking a visual change
 
@@ -199,6 +215,13 @@ The same run prints how each motion kept its pace (`[INFO] pace of …`, `pace(.
 thread's passes in the half second after the change, in order, in ms. One longer than a frame of the display (8.3 ms
 at 120 Hz) is a frame the motion did not get: a run of them is a stutter, a long first one a late start.
 
+And what the window costs the window server (`[INFO] window server, % of a core`, `windowServer(over:)`): standing
+still, and with an agent's mark at work, twice each. What a window costs to put on screen is spent there, not in the
+app: a mark that faded at the display's rate took a third of a core for as long as an agent worked (the system's
+"Using Significant Energy"), with the app at a fiftieth. Every other window's work is in the numbers: run it with
+nothing else moving on screen, and read the two beside each other. The two are the same while nothing in the window moves
+for as long as an agent works; if something must, it asks for a low frame rate (`preferredFrameRateRange`).
+
 ## Tests
 
 ```sh
@@ -217,12 +240,111 @@ No Xcode here (Command Line Tools only): `swift test` in `App/` needs
 Tests never touch real data: not `~/Library/Application Support/Soltz`, the login keychain, `~/.ssh`, or any host
 other than 127.0.0.1.
 
+## The terminal engine
+
+The terminal is built the way Rex's is: Ghostty's terminal-state library alone, `libghostty-vt` (parser, grid,
+scrollback, key and mouse encoding, and what of a frame is dirty; MIT, a C interface stable since 1.0), under a
+renderer and a view of the app's own. Until 0.4.0 it was the whole of Ghostty's surface, prebuilt, through
+`libghostty-spm`: Ghostty calls that interface its app's own, nothing in it could be told how often to draw, and its
+wrapper drew a frame twice for each title an agent set.
+
+- **The library** (`Packages/SoltzVT`): `scripts/build-vt.sh` builds it from Ghostty's source at the commit it names,
+  into `GhosttyVt.xcframework` there (not in the repository; needs `brew install zig`, the version the script names;
+  `scripts/bundle-app.sh` runs it, and so must whoever runs a package's tests in a new clone). `VTTerminal` wraps it:
+  write, resize, the screen as text, what a terminal tells its app (`onTitleChange`, `onWorkingDirectoryChange`, raw
+  as OSC 7 wrote it, `onBell`, `onNotification`, `onClipboardWrite`; a clipboard read gets no answer), keys
+  (`VTKeyEncoder`), the pointer (`VTGesture`, `VTMouse`), colours (`VTColors`), and `VTFrame`, what there is to draw.
+- **The renderer and the view** (`Packages/SoltzRender`): `TerminalRenderer` (Metal, one draw call a band, glyph atlases
+  Core Text fills, only dirty lines put together again; the device, the shaders and the atlas of a font are one for
+  all panes, `RenderResources`, and `TerminalRenderer.warm()` compiles the shaders off the main thread),
+  `TerminalSurface` (the view, in band layers: `+Keys` for the keyboard, input methods, paste and drops, `+Mouse` for selection, copy,
+  scrollback, reports to a program that asks and a Command-click on a link of http, https or mailto) and
+  `SoltzRenderDemo` (the shell on glass; `--shot out.png` for a frame as a picture, `--bytes file` for what a real
+  program wrote, recorded with `script`; `--behind` to measure it without taking the keys; `--for 10` quits after ten
+  seconds and prints the frames presented and skipped, and the bands presented).
+- **The view draws on output, with no display link** (`TerminalSurface.owe`): at once, or after what is left of the
+  least time between frames since the last (`least`): a sixtieth of a second for a second after the user typed,
+  scrolled or selected in a pane with the keys (`attend`), the display's rate while scrolling, a twentieth otherwise:
+  an agent printing on its own is drawn twenty times a second at most. A key typed while a frame waits at a
+  twentieth brings it forward, so its echo is not held back. A display link that ran only for the frames owed still
+  woke the process nine times for each. Nothing is drawn for a pane not shown (`isShown`), a window covered, or a
+  program in the middle of a frame of its own (synchronized output, waited on for a second); the cursor blinks from a
+  timer, where the keys are.
+- **Only what changed is presented** (`TerminalRenderer.prepare`, `TerminalSurface.draw`, `bands`): an agent writes its
+  whole live region again for its spinner, and the library calls every line of it dirty. `prepare` compares each line
+  it puts together, and the cursor, composed text and a copy's light, with what they were, and returns the lines
+  whose pixels changed (a glyph hanging into the next line puts that one in). None, and nothing is presented: the
+  layer shows what it has. And the picture is in band layers of eight lines (`TerminalSurface.band`), each presenting
+  only when a line of it changed: the window server puts over the glass again only what was presented. Every
+  rectangle is drawn into every band and cut at its edges (`Frame.top` in the shader), so a band is the whole picture
+  cut there (`image(band:)`, tested). A new size, font, colours or band layers present every band.
+  `framesDrawn`, `framesSkipped` and `bandsPresented` count it.
+- **A terminal out of sight keeps no picture** (`TerminalSurface.rest`, `lay`): its band layers' buffers are
+  together the pane's size in pixels (23.5 MB for a pane the width of the window), and nothing but a new layer lets go
+  of all of them: one made smaller keeps the one last shown, one emptied keeps all. So a pane hidden (`viewDidHide`,
+  after its fade) or out of its window for a second loses its bands, and gets new ones that draw every line when seen
+  again (a millisecond or two). A band has two buffers, not three: printing without pause a layer used all three, and
+  with two it never waited for one longer than 4.5 ms. A window covered or minimised keeps its buffers: a new layer
+  then is seen empty for most of a second once the window is back, until the system says so, and a minimised one
+  frees nothing anyway.
+- **A local shell is started by Soltz Shells, not by the app** (`core/.../local/shells.rs`, `Contents/Helpers/Soltz
+  Shells.app`, built and signed by `bundle-app.sh`): macOS bills energy to the app a process was started from (its
+  coalition), so an agent or a build in a pane was Soltz's in the battery menu ("Using Significant Energy"), at
+  some ten times what the app spent itself. launchd starts the helper (`launchctl bootstrap`, a job of the app's
+  pid, removed when the app is gone) in a coalition of its own; it opens each pty and starts each shell with
+  portable-pty as the app did, with the app's environment, and passes the pty's master back over a socket that
+  was in a folder of mode 700 and was accepted once, from this user. The app reads, writes and sizes the pty as
+  before. Rex's shells are under Rex Server the same way. Without the helper beside the executable (cargo tests,
+  the demo) the app starts the shell itself. A shell's privacy prompts (Documents and the like) now name Soltz
+  Shells. Check that a change keeps it apart: `ps -o ppid=` of the helper is 1.
+- **What the terminal answers its program leaves with the terminal free** (`TerminalSurface.Shared.with`): a program
+  that asks and never reads would otherwise hold the lock, with whoever sends for it, against the thread that draws.
+  What the terminal reports (`SoltzTerminalModel.listen`) comes on the thread that feeds it, with the terminal held:
+  it is handed to the main thread, and nothing is asked of the terminal from there.
+- **It looks as the engine before it did**, on purpose: JetBrains Mono when no font is named (the files Ghostty has
+  built in, copied by `build-vt.sh`, registered for this process, `GlyphAtlas.builtIn`), a cell rounded to the pixel
+  as Ghostty rounds it, text drawn without font smoothing, two points of room round the grid
+  (`SoltzTerminalView.Host.room`), a hollow cursor without the keys, the palettes (`SoltzTerminalModel.light`, `dark`),
+  and signs side by side drawn as one line of text where the font joins them (`->`, `!=`; `TerminalRenderer.run`,
+  `GlyphAtlas.joins`), but not under the cursor: a cursor that only moves dirties no line, so the line it left and
+  the one it came to are put together again (`prepare`). Compare a change to it with the captures.
+- **`SoltzTerminalModel` and `SoltzTerminalView` are all the app knows of its terminal** (`Packages/SoltzTerminal`).
+  The folder of OSC 7 is taken from a shell on this Mac only (`folder`), and is the terminal's title until a program
+  names it (`titled`, `moved`: Ghostty's surface did that, the library does not); a program's clipboard write and a
+  paste whose lines would run are asked about (`confirm`); a bell is passed on once in a tenth of a second and a
+  notification once in a second (`listen`), as a host can print them without end. `readScreenText` is nil until the
+  view has been in a window, which is what a test means by a terminal on screen.
+- **Measured against the engine before it**, each demo's own process (`sh scripts/engine-cost.sh`, and `quiet` for
+  nothing printing): a line printed 12 times a second, 7 to 9 ms of CPU a second and 1 to 3 wakeups against 13 to 15
+  and 17 to 34; nothing printing, none without the keys and 1.4 to 1.9 ms with them and the cursor blinking, against
+  3.2; a file of 32 MB printed in 0.16 s against 0.23. What the window server pays for a demo's window is the same for
+  both, as far as a screen with other things moving on it lets it be read (three rounds each, twice: no difference
+  outside the ten points the readings vary by). For the app's own window, `sh scripts/window-cost.sh`: the window
+  server's share of a core with the running Soltz hidden and shown, in turn. With an agent at work in it and nothing else moving
+  on screen: 4 hidden, 10 shown. Another app that draws without pause puts tens of points on both (Tendedero did:
+  30 to 47 with Soltz hidden), so read its CPU beside the window server's before believing either.
+- **Measured against Rex** (0.1.0 preview, its app and its server together, the same scripts in a pane of each): a
+  spinner 12 times a second, 14 to 15 ms of CPU a second and some 570 wakeups against the engine's 10 and 2; the same
+  with a title each frame, 85 against 9 to 10, and 32 for the whole app with a Claude Code session in the pane as
+  well; nothing printing, 5 against 1.3 to 1.9; 32 MB printed in 0.19 s against 0.16. And the window server pays the
+  same for either window with that spinner in it: 2 hidden and 10 shown for Rex, 1 and 9 for Soltz. With a
+  Claude Code agent running a command in the pane, the window server is at 2 hidden and 15 shown for Rex, 2 and 8
+  for Soltz, and the apps themselves at some 32 ms a second (Rex and its server) and 12 (Soltz).
+- **Not there, that the engine before it had**: images (kitty graphics), a click on a URL that is plain text (only a
+  link a program marks, OSC 8), Ghostty's own key bindings (⌘K and the like), a drag that scrolls on past the edge,
+  Braille and Powerline shapes drawn to the cell.
+
 ## Signing and icon
 
 `scripts/bundle-app.sh` signs ad hoc, so the Keychain asks for the vault key ("soltz") once after every rebuild;
 "Always Allow" lasts until the next one. Only an Apple-issued certificate (Developer ID) stops that: macOS ties a
 Keychain item to the build's hash otherwise, and a self-signed certificate was tried and is asked just the same.
 The user chose to keep the key in the Keychain and accept the prompt.
+
+The same signature is why no notification is shown: macOS 27 answers an ad hoc build's request to notify with an error
+("Notifications are not allowed for this application", `UNErrorDomain` 1) and asks the user nothing, and the app is in
+no list in System Settings. A self-signed certificate is answered the same. The Dock icon bounces instead
+(`startNotices`), beside its badge and the pane's mark; banners need the Apple-issued certificate.
 
 The app icon is `App/Icon/AppIcon.icns` (`scripts/make-icon.sh`); the layered `AppIcon.icon` is used only where full
 Xcode is installed.
@@ -272,5 +394,5 @@ These came out of a security audit; keep them when changing the code they cover.
 - **Agents**: off unless the user turns it on. A Unix socket of mode 600, never a TCP port (a web page reaches
   those). An agent's command goes only to a host with a session connected now: the server opens no connection,
   answers no host-key question and reads nothing from the vault. No command or output of it is logged.
-- **Build**: hardened runtime, `--locked` cargo builds, the terminal engine pinned by commit and by the hash of its
-  library (`ghostty_sha256` in `scripts/bundle-app.sh`; update it only together with the package pin).
+- **Build**: hardened runtime, `--locked` cargo builds, the terminal's library built from Ghostty's source at one
+  commit (`ghostty_commit` in `scripts/build-vt.sh`, which builds from nothing else and from no changed checkout).

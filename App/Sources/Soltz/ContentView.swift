@@ -435,7 +435,7 @@ private struct PaneCard: View {
         }
         .animation(Theme.motion, value: isActive && isSplit)
         .animation(Theme.motion, value: isActive || !isSplit)
-        .overlay(alignment: .bottom) { PaneStateOverlay(session: session) }
+        .overlay(alignment: .bottom) { PaneStateOverlay(session: session, hidden: hidden) }
         // A host or a session dragged here from the sidebar is new work beside this pane; a tab dragged here from
         // the strip joins it, and so does another pane, dragged by its header (`PaneDrop` takes the drag).
         // Keep `PaneDrop` mounted and toggle `isHidden` so switching tabs or maximizing never reallocates NSViews.
@@ -499,7 +499,7 @@ private struct PaneHeader: View {
             HStack(spacing: 6) {
                 ZStack {
                     if let agent = session.agent {
-                        AgentMark(agent: agent, size: Theme.paneIcon, weight: .semibold, paused: hidden)
+                        AgentMark(agent: agent, program: session.program, size: Theme.paneIcon, weight: .semibold)
                     } else {
                         Image(systemName: "chevron.right").font(.system(size: Theme.paneIcon - 2, weight: .semibold))
                             .foregroundStyle(.secondary).accessibilityHidden(true)
@@ -602,6 +602,8 @@ private struct PaneDropOverlay: View {
 /// Isolated connecting/ended pill so `step` and `reconnectWait` updates only re-evaluate this pill.
 private struct PaneStateOverlay: View {
     let session: TerminalSession
+    /// Its pane is in the window unseen: the spinner would turn there for as long as a host cannot be reached.
+    var hidden = false
     @Environment(Workspace.self) private var workspace
 
     var body: some View {
@@ -616,7 +618,7 @@ private struct PaneStateOverlay: View {
                         if reconnectable { Button("Reconnect") { workspace.reconnect(session) } }
                     } else {
                         // upstream's overlay while connecting, the automatic reconnect's waits included (ConnectionStatusPanel).
-                        Label { Text(QuickConnectView.label(for: session.step)) } icon: { ProgressView().controlSize(.small) }
+                        Label { Text(QuickConnectView.label(for: session.step)) } icon: { if hidden { Image(systemName: "ellipsis") } else { ProgressView().controlSize(.small) } }
                         switch session.reconnectWait {
                         case .offline?: Text("You’re offline — reconnecting when the network is back").foregroundStyle(.secondary)
                         case .slow?: Text("Host still unreachable — retrying every 30 seconds").foregroundStyle(.secondary)
@@ -1015,7 +1017,7 @@ private struct TabChip: View {
                 } else if isPinned {
                     Image(systemName: "pin.fill").font(.system(size: 8)).transition(Theme.arrival)
                 } else if let agent, !ended {
-                    AgentMark(agent: agent, size: 9, weight: .semibold).transition(Theme.arrival)
+                    AgentMark(agent: agent, program: workspace.program(in: tab.root.sessionIds), size: 9, weight: .semibold).transition(Theme.arrival)
                 } else {
                     Circle().fill(ended ? AnyShapeStyle(.tertiary) : AnyShapeStyle(.green)).frame(width: 6, height: 6)
                         .transition(Theme.arrival)

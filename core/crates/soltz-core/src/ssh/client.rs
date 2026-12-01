@@ -1306,11 +1306,13 @@ pub async fn connect(
             let mut empty_probes = 0u32;
             loop {
                 // Adaptive cadence: responsive right after connect or change (2 s), then
-                // backs off (5 s → 15 s) while idle so background sessions stay light.
+                // backs off (5 s → 15 s → 60 s) while idle so background sessions stay light:
+                // a pane left in an agent or a TUI never prints OSC 7, and is asked for as long as it is open.
                 let delay = match unchanged {
                     0..=2 => std::time::Duration::from_secs(2),
                     3..=6 => std::time::Duration::from_secs(5),
-                    _ => std::time::Duration::from_secs(15),
+                    7..=20 => std::time::Duration::from_secs(15),
+                    _ => std::time::Duration::from_secs(60),
                 };
                 tokio::select! {
                     _ = poll_closed.cancelled() => break,

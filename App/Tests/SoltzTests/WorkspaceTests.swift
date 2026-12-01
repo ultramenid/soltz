@@ -199,6 +199,13 @@ import Testing
         workspace.selectTab(offset: -1)
         #expect(workspace.layout.activeSplitTabId == ids[2], "previous wraps to the last tab")
 
+        workspace.selectTab(number: 2)
+        #expect(workspace.layout.activeSplitTabId == ids[1], "⌘2 is the strip's second tab")
+        workspace.selectTab(number: 9)
+        #expect(workspace.layout.activeSplitTabId == ids[2], "⌘9 is the last, however many there are")
+        workspace.selectTab(number: 5)
+        #expect(workspace.layout.activeSplitTabId == ids[2], "a number past the strip does nothing")
+
         workspace.togglePin(ids[2])
         #expect(workspace.tabs.map(\.id) == [ids[2], ids[0], ids[1]])
         _ = workspace.dropped(Dragged(kind: .tab, id: ids[1]), before: ids[0])

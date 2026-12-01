@@ -22,7 +22,7 @@ import Testing
         #expect(args["preCommand"] == .null, "a host whose pre-command names a snippet sends no inline command")
         #expect(args["autoForward"] == false)
         #expect(args["proxy"] == ["kind": "direct"] && args["jumpHosts"] == .null && args["envVars"] == .null)
-        #expect(try workspace.connectArgs(for: host([:]), login: Login(username: "me"))["keepaliveIntervalSecs"] == 3)
+        #expect(try workspace.connectArgs(for: host([:]), login: Login(username: "me"))["keepaliveIntervalSecs"] == 10)
     }
 
     @Test func aProxyWithoutAHostIsRefused() throws {

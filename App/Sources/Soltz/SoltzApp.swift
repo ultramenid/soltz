@@ -218,6 +218,12 @@ struct SoltzCommands: Commands {
                 .keyboardShortcut(shortcuts.keyboardShortcut("prev-tab"))
             Button("Show Next Tab") { workspace.selectTab(offset: 1) }
                 .keyboardShortcut(shortcuts.keyboardShortcut("next-tab"))
+            Menu("Show Tab") {
+                ForEach(1...9, id: \.self) { number in
+                    Button(number == 9 ? "Last Tab" : "Tab \(number)") { workspace.selectTab(number: number) }
+                        .keyboardShortcut(KeyEquivalent(Character("\(number)")), modifiers: .command)
+                }
+            }
             Divider()
         }
     }

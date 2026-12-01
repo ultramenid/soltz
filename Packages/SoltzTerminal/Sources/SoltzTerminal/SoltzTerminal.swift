@@ -1,10 +1,10 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 import AppKit
-import Combine
 import Foundation
-import GhosttyKit
-import GhosttyTerminal
+import SoltzRender
+import SoltzVT
 import SwiftUI
+import Synchronization
 
 /// Grid size reported when the terminal view is laid out or resized.
 public struct SoltzTerminalSize: Sendable, Equatable {
@@ -21,33 +21,34 @@ public struct SoltzTerminalSize: Sendable, Equatable {
     }
 }
 
-/// One terminal surface. The terminal never runs a process: bytes come in through `feed`,
-/// keystrokes and protocol replies go out through `onInput`.
+/// One terminal: Ghostty's terminal-state library (`SoltzVT`) under the app's own renderer and view (`SoltzRender`).
+/// It never runs a process: bytes come in through `feed`, keystrokes and protocol replies go out through `onInput`.
 @MainActor
 public final class SoltzTerminalModel {
     private static let liveModels = NSHashTable<SoltzTerminalModel>.weakObjects()
-    private static var systemColorsObserver: AnyCancellable?
+    private static var systemColorsObserver: NSObjectProtocol?
 
-    let state: TerminalViewState
-    let view: SoltzAppTerminalView
-    private var fontConfig: TerminalConfiguration
+    /// The terminal's view, which lives as long as the model: SwiftUI mounts it and takes it down (`SoltzTerminalView`),
+    /// and the screen and its scrollback stay across a change of tab.
+    nonisolated let view: TerminalSurface
     /// Whether its pane is on screen. One that is not draws nothing, whatever its shell prints, until it is again.
     public var isShown: Bool {
-        get { state.isSurfaceVisible }
-        set {
-            guard state.isSurfaceVisible != newValue else { return }
-            state.isSurfaceVisible = newValue
-            view.setSurfaceVisible(newValue)
-        }
+        get { view.isShown }
+        set { view.isShown = newValue }
     }
-    nonisolated let session: InMemoryTerminalSession
-    private var subscriptions: Set<AnyCancellable> = []
     /// The user allowed this terminal's programs to set the clipboard until it closes.
     private var allowsClipboardWrites = false
+    /// Asked for the keys before it could take them (`focus`, `refocus`).
+    private var pendingFocus = false
+    /// Its view has been in a window (`Host.viewDidMoveToWindow`, `readScreenText`).
+    var appeared = false
+    /// The title the app was last told, the one a program last set (none for none, or an empty one), and the
+    /// folder a shell last reported.
+    private var title: String?, named = "", folder: String?
 
     /// Window title set by the remote side (OSC 0/2).
     public var onTitleChange: ((String) -> Void)?
-    /// Working directory reported by the remote shell (OSC 7), as Ghostty decodes it.
+    /// Working directory reported by a shell on this Mac (OSC 7), as a path.
     public var onWorkingDirectoryChange: ((String) -> Void)?
     /// True when the terminal's program calls for the user (the bell, or a notification: OSC 9, OSC 777) while the
     /// keys are elsewhere; false once the terminal has them.
@@ -56,57 +57,33 @@ public final class SoltzTerminalModel {
     /// it says.
     public var onCall: ((String?) -> Void)?
     /// The terminal has the keys.
-    public var isFocused: Bool { state.isFocused }
-
-    private static func currentAppearanceScheme() -> TerminalColorScheme? {
-        guard let app = NSApp else { return nil }
-        let effective = app.appearance ?? app.effectiveAppearance
-        return effective.bestMatch(from: [.aqua, .darkAqua]) == .darkAqua ? .dark : .light
-    }
-
-    private static func ensureSystemColorsObserver() {
-        guard systemColorsObserver == nil else { return }
-        // One process-wide observer so accent colour changes refresh every open terminal without N observers.
-        systemColorsObserver = NotificationCenter.default.publisher(for: NSColor.systemColorsDidChangeNotification)
-            .sink { _ in
-                MainActor.assumeIsolated {
-                    let palette = theme()
-                    for model in liveModels.allObjects {
-                        _ = model.state.controller.setTheme(palette)
-                    }
-                }
-            }
-    }
+    public var isFocused: Bool { view.hasKeys }
 
     /// Updates every open terminal's font when the configuration changed.
     @discardableResult
     public static func setSharedFont(family: String?, size: Double, lineHeight: Double) -> Bool {
-        let config = configuration(fontFamily: family, fontSize: size, lineHeight: lineHeight)
-        var allOK = true
-        for model in liveModels.allObjects {
-            if model.fontConfig != config {
-                let ok = model.state.controller.setTerminalConfiguration(config)
-                if ok { model.fontConfig = config } else { allOK = false }
-            }
-        }
-        return allOK
+        for model in liveModels.allObjects { model.setFont(family: family, size: size, lineHeight: lineHeight) }
+        return true
     }
 
-    /// Pushes the app's current appearance to every open terminal controller.
+    /// Pushes the app's current appearance to every open terminal.
     public static func syncAppearance() {
-        guard let scheme = currentAppearanceScheme() else { return }
-        for model in liveModels.allObjects {
-            model.state.controller.setColorScheme(scheme)
-        }
+        let dark = isDark
+        for model in liveModels.allObjects { model.colour(dark: dark) }
     }
 
-    /// Colours follow the system appearance: the library's built-in light (Alabaster) and dark
-    /// (Afterglow) palettes, picked from the view's effective appearance.
+    private static var isDark: Bool {
+        guard let app = NSApp else { return false }
+        return (app.appearance ?? app.effectiveAppearance).bestMatch(from: [.aqua, .darkAqua]) == .darkAqua
+    }
+
+    /// Colours follow the app's appearance: the light (Alabaster) and dark (Afterglow) palettes.
     /// - Parameters:
-    ///   - fontFamily: `nil` for Ghostty's built-in font.
+    ///   - fontFamily: `nil` for the built-in font.
     ///   - lineHeight: multiplier; 1.2 makes each cell 20% taller.
-    ///   - onInput: bytes to send to the remote side. Called on a Ghostty I/O thread.
-    ///   - onResize: new grid size. Called on any thread.
+    ///   - onInput: bytes to send to the remote side. Keys come on the main thread, the terminal's own answers on
+    ///     the thread that calls `feed`.
+    ///   - onResize: new grid size.
     public init(
         fontFamily: String? = nil,
         fontSize: Double = 13,
@@ -114,143 +91,210 @@ public final class SoltzTerminalModel {
         onInput: @escaping @Sendable (Data) -> Void,
         onResize: @escaping @Sendable (SoltzTerminalSize) -> Void
     ) {
-        session = InMemoryTerminalSession(write: onInput, resize: { v in
-            onResize(SoltzTerminalSize(
-                columns: Int(v.columns), rows: Int(v.rows),
-                widthPixels: Int(v.widthPixels), heightPixels: Int(v.heightPixels)
-            ))
-        }, suppressesPixelOnlyResizes: true)
-        let config = Self.configuration(fontFamily: fontFamily, fontSize: fontSize, lineHeight: lineHeight)
-        fontConfig = config
-        // Each terminal keeps its own TerminalController so wakeups from one printing pane never trigger
-        // main-thread Metal redraws across idle sibling panes (`TerminalController.handleWakeup` fans out to all
-        // surfaces attached to a controller).
-        let controller = TerminalController(
-            configSource: .generated(TerminalConfiguration.default.rendered),
-            theme: Self.theme(),
-            terminalConfiguration: config
-        )
-        if let scheme = Self.currentAppearanceScheme() {
-            controller.setColorScheme(scheme)
+        let font = Self.font(family: fontFamily, size: fontSize, lineHeight: lineHeight)
+        // Nil only when the library cannot have the memory for a screen of 80 by 24.
+        guard let view = TerminalSurface(fontName: font.name, pointSize: font.size, lineHeight: font.lineHeight) else {
+            fatalError("no memory for a terminal")
         }
-        state = TerminalViewState(controller: controller)
-        state.configuration = TerminalSurfaceOptions(backend: .inMemory(session))
-        // The surface (screen + scrollback) lives as long as its NSView. Owning the view here instead
-        // of letting SwiftUI make a new one per mount keeps the terminal across tab switches.
-        let view = SoltzAppTerminalView(frame: .zero)
-        view.delegate = state
-        view.controller = controller
-        view.configuration = state.configuration
-        view.setSurfaceVisible(true)
-        state.makePlatformView = { view }
         self.view = view
-        Self.ensureSystemColorsObserver()
-        Self.liveModels.add(self)
-        // A program in the terminal setting the clipboard (OSC 52), or a paste Ghostty flags as able to run commands,
-        // is the user's call: asked about here, never decided silently. Reading the clipboard is refused.
-        state.onClipboardConfirmationRequest = { [weak self, weak view] request in
-            guard let self, let window = view?.window else { return request.respond(allow: false) }
-            self.confirm(request, in: window)
+        view.onInput = onInput
+        // Its program is told of a grid that changed, not of the same grid on a display of another scale: every
+        // telling is a resize of the session on its host.
+        let grid = Mutex<[Int]>([])
+        view.onResize = { columns, rows, width, height in
+            let changed = grid.withLock { last in
+                defer { last = [columns, rows] }
+                return last != [columns, rows]
+            }
+            if changed { onResize(SoltzTerminalSize(columns: columns, rows: rows, widthPixels: width, heightPixels: height)) }
         }
-        state.$title.dropFirst().removeDuplicates()
-            .sink { [weak self] in self?.onTitleChange?($0) }
-            .store(in: &subscriptions)
-        state.$workingDirectory.compactMap(\.self).removeDuplicates()
-            .sink { [weak self] in self?.onWorkingDirectoryChange?($0) }
-            .store(in: &subscriptions)
-        state.$bellCount.dropFirst().map { _ in true }
-            .merge(with: state.$lastDesktopNotificationAt.dropFirst().map { _ in true })
-            .filter { [weak self] _ in self?.state.isFocused == false }
-            .merge(with: state.$isFocused.filter(\.self).map { _ in false })
-            .sink { [weak self] in self?.onAttention?($0) }
-            .store(in: &subscriptions)
-        state.$bellCount.dropFirst().map { _ in String?.none }
-            // The notification's text is set before its time is.
-            .merge(with: state.$lastDesktopNotificationAt.dropFirst().map { [weak self] _ in self?.state.lastDesktopNotificationBody })
-            .sink { [weak self] in self?.onCall?($0) }
-            .store(in: &subscriptions)
+        view.onFocusChange = { [weak self] has in if has { self?.onAttention?(false) } }
+        view.onLink = { NSWorkspace.shared.open($0) }
+        // Lines pasted into a program that takes each as typed, and a program setting the clipboard (OSC 52), are the
+        // user's call: asked about here, never decided silently. Reading the clipboard is refused by the terminal itself.
+        view.onUnsafePaste = { [weak self] text, paste in self?.confirm(write: false, text) { paste() } }
+        view.withTerminal { listen(to: $0) }
+        colour(dark: Self.isDark)
+        Self.liveModels.add(self)
+        // One for the process: the accent's colour is the selection's in every open terminal.
+        if Self.systemColorsObserver == nil {
+            Self.systemColorsObserver = NotificationCenter.default.addObserver(forName: NSColor.systemColorsDidChangeNotification, object: nil, queue: .main) { _ in
+                MainActor.assumeIsolated { Self.syncAppearance() }
+            }
+        }
     }
 
-    /// Stops drawing, drops pending output, and frees the underlying Ghostty surface once any fade-out completes.
+    /// What the terminal reports of its program: on the thread its output is read on and with the terminal held, so
+    /// each is handed on to the main thread and nothing is asked of the terminal meanwhile.
+    private nonisolated func listen(to terminal: VTTerminal) {
+        terminal.onTitleChange = { [weak self] title in self?.onMain { $0.titled(title) } }
+        terminal.onWorkingDirectoryChange = { [weak self] raw in self?.onMain { $0.moved(raw) } }
+        // No more than a bell in a tenth of a second and a notification in a second, as Ghostty's surface let through:
+        // a host can print bells without end, and each is work on the main thread. One call at a time is in here, so
+        // the times need no lock.
+        var (rung, notified) = (0.0, 0.0)
+        terminal.onBell = { [weak self] in
+            let now = ProcessInfo.processInfo.systemUptime
+            guard now - rung >= 0.1 else { return }
+            rung = now
+            self?.onMain { $0.called(nil) }
+        }
+        terminal.onNotification = { [weak self] title, body in
+            let now = ProcessInfo.processInfo.systemUptime
+            guard now - notified >= 1 else { return }
+            notified = now
+            self?.onMain { $0.called(body.isEmpty ? title : body) }
+        }
+        terminal.onClipboardWrite = { [weak self] text in self?.onMain { $0.copy(text) } }
+    }
+
+    private nonisolated func onMain(_ body: @escaping @MainActor (SoltzTerminalModel) -> Void) {
+        DispatchQueue.main.async { [weak self] in if let self { body(self) } }
+    }
+
+    /// A program's title. An empty one is none again: the terminal is called by its shell's folder until a program
+    /// names it, as under Ghostty's own surface (a shell that sets no title has its tab follow `cd`).
+    private func titled(_ next: String) {
+        named = next
+        tell(next.isEmpty ? folder ?? "" : next)
+    }
+
+    private func tell(_ next: String) {
+        guard next != title else { return }
+        title = next
+        onTitleChange?(next)
+    }
+
+    private func moved(_ raw: String) {
+        guard let next = Self.folder(raw), next != folder else { return }
+        folder = next
+        onWorkingDirectoryChange?(next)
+        if named.isEmpty { tell(next) }
+    }
+
+    /// The folder a shell on this Mac says it is in (`file://host/path`), or nil: what a shell on another machine
+    /// says is no folder here, and a host can print anything.
+    /// Read as the core reads it (`osc7_path`), not as a URL: a shell prints its folder as it is, so a `#` or a `?`
+    /// is part of a name, and a `%` may be one too. No path with a control character in it is a folder's.
+    nonisolated static func folder(_ raw: String) -> String? {
+        guard raw.hasPrefix("file://") else { return nil }
+        let rest = raw.dropFirst("file://".count)
+        guard let slash = rest.firstIndex(of: "/") else { return nil }
+        var name = [CChar](repeating: 0, count: 256)
+        gethostname(&name, name.count - 1)
+        let (host, written) = (String(rest[..<slash]), String(rest[slash...]))
+        let here = host.isEmpty || host == "localhost" || host.caseInsensitiveCompare(name.withUnsafeBufferPointer { String(cString: $0.baseAddress!) }) == .orderedSame
+        let path = written.removingPercentEncoding ?? written
+        return here && !path.unicodeScalars.contains(where: CharacterSet.controlCharacters.contains) ? path : nil
+    }
+
+    private func called(_ text: String?) {
+        if !isFocused { onAttention?(true) }
+        onCall?(text)
+    }
+
+    /// Stops drawing and stops telling: what its program prints from now on goes nowhere.
     public func close() {
         Self.liveModels.remove(self)
-        subscriptions.removeAll()
-        onTitleChange = nil
-        onWorkingDirectoryChange = nil
-        onAttention = nil
-        onCall = nil
-        state.onClipboardConfirmationRequest = nil
-        session.discardPendingOutput()
+        (onTitleChange, onWorkingDirectoryChange, onAttention, onCall) = (nil, nil, nil, nil)
+        (view.onFocusChange, view.onUnsafePaste, view.onLink) = (nil, nil, nil)
+        // Its program prints on until the core has closed it too: what it asks from here on is asked of nobody, and
+        // the clipboard it was allowed is its no longer.
+        allowsClipboardWrites = false
+        view.withTerminal { terminal in
+            (terminal.onTitleChange, terminal.onWorkingDirectoryChange, terminal.onBell) = (nil, nil, nil)
+            (terminal.onNotification, terminal.onClipboardWrite) = (nil, nil)
+        }
         isShown = false
-        let tearDown: @MainActor () -> Void = { [view] in
-            view.controller = nil
-            view.delegate = nil
-        }
-        if view.window == nil {
-            tearDown()
-        } else {
-            DispatchQueue.main.asyncAfter(deadline: .now() + 0.4, execute: tearDown)
-        }
     }
 
-    /// The library's palettes with the system's own selection: its selected-text colours, the accent's shade behind
-    /// white text in dark and black text in light. The palettes' own selection drew text in the background colour on
-    /// a dark grey block, which could not be read on glass; text left in its own colours was faint where a program
-    /// had dimmed it.
-    static func theme() -> TerminalTheme {
-        func selecting(_ palette: TerminalConfiguration, _ appearance: NSAppearance.Name) -> TerminalConfiguration {
-            var colours: [String] = []
-            NSAppearance(named: appearance)?.performAsCurrentDrawingAppearance {
-                for colour in [NSColor.selectedTextBackgroundColor, .selectedTextColor] {
-                    guard let rgb = colour.usingColorSpace(.sRGB) else { continue }
-                    let parts = [rgb.redComponent, rgb.greenComponent, rgb.blueComponent].map { Int(($0 * 255).rounded()) }
-                    colours.append(String(format: "%02X%02X%02X", parts[0], parts[1], parts[2]))
-                }
-            }
-            return TerminalConfiguration(startingFrom: palette) { c in
-                // Both or neither: one of them alone could land on a colour too close to the other's.
-                guard colours.count == 2 else { return c.withSelectionForeground("cell-foreground") }
-                c.withSelectionBackground(colours[0])
-                c.withSelectionForeground(colours[1])
-            }
-        }
-        return TerminalTheme(light: selecting(.alabaster, .aqua), dark: selecting(.afterglow, .darkAqua).palette(8, color: darkGrey))
+    struct Palette {
+        var foreground, background, cursor: VTColor
+        var colours: [VTColor]
     }
 
-    /// Selects everything in the terminal, scrollback included (Ghostty's `select_all`).
+    /// Alabaster.
+    static let light = Palette(foreground: 0x000000, background: 0xF7F7F7, cursor: 0x007ACC, colours: [
+        0x000000, 0xAA3731, 0x448C27, 0xCB8800, 0x325CC0, 0x7A3E9D, 0x0083B2, 0xF7F7F7,
+        0x777777, 0xF03E31, 0x60CB00, 0xFFBC5D, 0x007ACC, 0xE64CE6, 0x00AACB, 0xF7F7F7,
+    ])
+    /// Afterglow, but for its grey ("bright black", what programs draw their asides in): its own, 505050, is the
+    /// shade of the glass it is on.
+    static let dark = Palette(foreground: 0xD0D0D0, background: 0x212121, cursor: 0xD0D0D0, colours: [
+        0x151515, 0xAC4142, 0x7E8E50, 0xE4B567, 0x6C99BB, 0x9F4E86, 0x7DD5CF, 0xD0D0D0,
+        0x969696, 0xAC4142, 0x7E8E50, 0xE4B567, 0x6C99BB, 0x9F4E86, 0x7DD5CF, 0xF5F5F5,
+    ])
+
+    /// The system's own selection: its selected-text colours, the accent's shade behind white text in dark and
+    /// black text in light. Text left in its own colours was faint where a program had dimmed it. Nil when the
+    /// system gives none: the terminal's two colours change places then.
+    static func selection(dark: Bool) -> (background: VTColor, text: VTColor)? {
+        var colours: [VTColor] = []
+        NSAppearance(named: dark ? .darkAqua : .aqua)?.performAsCurrentDrawingAppearance {
+            for colour in [NSColor.selectedTextBackgroundColor, .selectedTextColor] {
+                guard let rgb = colour.usingColorSpace(.sRGB) else { continue }
+                func part(_ value: CGFloat) -> UInt8 { UInt8((value * 255).rounded().clamped(to: 0 ... 255)) }
+                colours.append(VTColor(red: part(rgb.redComponent), green: part(rgb.greenComponent), blue: part(rgb.blueComponent)))
+            }
+        }
+        return colours.count == 2 ? (colours[0], colours[1]) : nil
+    }
+
+    /// The palette of an appearance. The terminal's background is the palette's for reverse video and for a program
+    /// that asks; where a cell has none of its own nothing is drawn, and what is behind the view shows.
+    func colour(dark: Bool) {
+        let palette = dark ? Self.dark : Self.light
+        view.withTerminal { terminal in
+            terminal.setForeground(palette.foreground)
+            terminal.setBackground(palette.background)
+            terminal.setCursorColor(palette.cursor)
+            terminal.setPalette(palette.colours)
+            terminal.isDark = dark
+        }
+        view.selection = Self.selection(dark: dark)
+    }
+
+    /// Selects everything in the terminal, scrollback included.
     @discardableResult
     public func selectAll() -> Bool {
-        state.performBindingAction("select_all")
+        view.selectAll(nil)
+        return true
     }
 
-    /// Output from the remote side. Thread-safe and non-blocking; bytes fed before the view
-    /// appears are buffered (oldest dropped past 1 MiB).
-    // shortcut: once the view is attached the parse queue is unbounded; expose the session's
-    // setOutputBacklogHandler when the Rust core needs backpressure for fast streams.
+    /// Output from the remote side, from any thread: it returns when the terminal has taken the bytes.
     public nonisolated func feed(_ data: Data) {
-        session.receive(data)
+        view.feed(data)
     }
 
-    /// `false` when Ghostty rejected the resulting config; the previous font then stays.
+    /// Always true: a font the Mac does not have is drawn in the built-in one.
     @discardableResult
     public func setFont(family: String?, size: Double, lineHeight: Double) -> Bool {
-        let config = Self.configuration(fontFamily: family, fontSize: size, lineHeight: lineHeight)
-        guard fontConfig != config else { return true }
-        let ok = state.controller.setTerminalConfiguration(config)
-        if ok { fontConfig = config }
-        return ok
+        let font = Self.font(family: family, size: size, lineHeight: lineHeight)
+        view.setFont(name: font.name, pointSize: font.size, lineHeight: font.lineHeight)
+        return true
     }
 
-    private func confirm(_ request: TerminalClipboardConfirmationRequest, in window: NSWindow) {
-        switch request.kind {
-        case .osc52Read: return request.respond(allow: false)
-        case .osc52Write where allowsClipboardWrites: return request.respond(allow: true)
-        default: break
+    /// A setting as the view takes it: no family for a blank one, and a size and a line height that are numbers a
+    /// line can be drawn at (settings can arrive from synced data).
+    nonisolated static func font(family: String?, size: Double, lineHeight: Double) -> (name: String?, size: CGFloat, lineHeight: CGFloat) {
+        let family = (family ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+        return (family.isEmpty ? nil : family, size.isFinite && size > 0 ? min(size, 200) : 13,
+                lineHeight.isFinite && lineHeight > 0 ? min(max(lineHeight, 0.5), 4) : 1)
+    }
+
+    private func copy(_ text: String) {
+        confirm(write: true, text) {
+            NSPasteboard.general.clearContents()
+            NSPasteboard.general.setString(text, forType: .string)
         }
-        let write = request.kind == .osc52Write
+    }
+
+    private func confirm(write: Bool, _ contents: String, then allow: @escaping () -> Void) {
+        if write, allowsClipboardWrites { return allow() }
+        guard let window = view.window else { return }
         let alert = NSAlert()
         alert.messageText = write ? "Let This Terminal Change the Clipboard?" : "Paste This Text?"
-        let shown = request.contents.count > 300 ? request.contents.prefix(300) + "…" : request.contents
+        let shown = contents.count > 300 ? contents.prefix(300) + "…" : contents
         alert.informativeText = (write ? "A program in the terminal wants to copy:" : "It could run commands as soon as it is pasted:")
             + "\n\n\(shown)"
         // The first button is the default: Return never allows.
@@ -261,115 +305,43 @@ public final class SoltzTerminalModel {
             alert.suppressionButton?.title = "Allow until this terminal closes"
         }
         alert.beginSheetModal(for: window) { [weak self] response in
-            let allowed = response == .alertSecondButtonReturn
-            if allowed, write, alert.suppressionButton?.state == .on { self?.allowsClipboardWrites = true }
-            request.respond(allow: allowed)
+            guard response == .alertSecondButtonReturn else { return }
+            if write, alert.suppressionButton?.state == .on { self?.allowsClipboardWrites = true }
+            allow()
         }
     }
 
-    nonisolated static let faint = 0.75
-    /// The dark palette's grey ("bright black", what programs draw their asides in): Afterglow's own, 505050, is
-    /// the shade of the glass it is on.
-    static let darkGrey = "969696"
-
-    /// Settings can arrive from synced data, so the family is stripped of control characters:
-    /// a newline would otherwise inject arbitrary config keys.
-    nonisolated static func configuration(fontFamily: String?, fontSize: Double, lineHeight: Double) -> TerminalConfiguration {
-        TerminalConfiguration { c in
-            // The default background is left fully transparent, so whatever the host puts behind the
-            // view shows through: the system window background, or glass/material. The palette's own
-            // background still drives reverse video and OSC 11 replies.
-            c.withBackgroundOpacity(0)
-            // Ghostty's default lets any output set the Mac's clipboard; here it asks first (see `confirm`).
-            c.withCustom("clipboard-write", "ask")
-            // Text a program dims is read on glass, and in a pane that is itself dimmed for not having the keys:
-            // it keeps more of its colour than Ghostty's half. (`minimum-contrast` is no help here: with a clear
-            // background it measures against black, and turns what fails pure white, or all text white in light.)
-            c.withCustom("faint-opacity", "\(Self.faint)")
-            let family = String((fontFamily ?? "").unicodeScalars.filter { !CharacterSet.controlCharacters.contains($0) })
-                .trimmingCharacters(in: .whitespaces)
-            if !family.isEmpty { c.withFontFamily(family) }
-            if fontSize.isFinite, fontSize > 0 { c.withFontSize(Float(fontSize)) }
-            if lineHeight.isFinite, lineHeight > 0, lineHeight != 1 {
-                c.withCustom("adjust-cell-height", "\(Int(((lineHeight - 1) * 100).rounded()))%")
-            }
-        }
-    }
-
-    /// Makes the terminal the first responder (it then receives keys and Edit menu copy/paste).
+    /// Makes the terminal the first responder (it then receives keys and Edit menu copy/paste), now or as soon as it
+    /// is in a window and seen.
     public func focus() {
-        view.requestFocus()
+        pendingFocus = true
+        DispatchQueue.main.async { [weak self] in self?.refocus() }
     }
 
-    /// Scrollback plus screen as text, soft-wrapped rows joined. `nil` until the view has appeared.
-    /// Reflects output parsed so far; `feed` is asynchronous.
+    func refocus() {
+        guard pendingFocus, let window = view.window, !view.isHiddenOrHasHiddenAncestor else { return }
+        if window.firstResponder !== view { window.makeFirstResponder(view) }
+        pendingFocus = false
+    }
+
+    /// Scrollback plus screen as text, soft-wrapped rows joined: what has been fed so far. `nil` until the view has
+    /// appeared: "on screen" is what a test asks of it. From then on it is read wherever the view is, as a session
+    /// whose workspace was left is.
     public func readScreenText() -> String? {
-        // shortcut: GhosttyTerminal keeps the raw surface internal, so it is reached by reflection;
-        // upgrade to a wrapper API before shipping. A renamed field returns nil, which --smoke catches.
-        guard let surface = state.surface,
-              let raw = Mirror(reflecting: surface).descendant("surface") as? ghostty_surface_t
-        else { return nil }
-        let everything = ghostty_selection_s(
-            top_left: ghostty_point_s(tag: GHOSTTY_POINT_SCREEN, coord: GHOSTTY_POINT_COORD_TOP_LEFT, x: 0, y: 0),
-            bottom_right: ghostty_point_s(tag: GHOSTTY_POINT_SCREEN, coord: GHOSTTY_POINT_COORD_BOTTOM_RIGHT, x: 0, y: 0),
-            rectangle: false
-        )
-        var text = ghostty_text_s()
-        guard ghostty_surface_read_text(raw, everything, &text) else { return nil }
-        defer { ghostty_surface_free_text(raw, &text) }
-        guard let bytes = text.text else { return "" }
-        return String(decoding: UnsafeRawBufferPointer(start: bytes, count: Int(text.text_len)), as: UTF8.self)
+        if view.window != nil { appeared = true }
+        return appeared ? view.withTerminal { $0.text() } : nil
     }
 }
 
-/// Subclass of Ghostty's AppKit terminal view that avoids spurious `layout()` redraws during ancestor pane
-/// animations and handles direct focus replay.
-@MainActor
-final class SoltzAppTerminalView: TerminalView {
-    private var pendingFocus = false
-    private var lastLayoutSize = NSSize.zero
-
-    override init(frame: NSRect) {
-        super.init(frame: frame)
+extension VTColor: @retroactive ExpressibleByIntegerLiteral {
+    /// 0xRRGGBB.
+    public init(integerLiteral hex: UInt32) {
+        self.init(red: UInt8(hex >> 16 & 0xFF), green: UInt8(hex >> 8 & 0xFF), blue: UInt8(hex & 0xFF))
     }
+}
 
-    @available(*, unavailable)
-    required init?(coder _: NSCoder) {
-        fatalError("init(coder:) has not been implemented")
-    }
-
-    override func layout() {
-        // AppTerminalView.layout() unconditionally calls fitToSize() + requestImmediateTick(). Skip when our own
-        // bounds have not changed so animating an ancestor pane never forces 120 Hz Metal redraws.
-        if bounds.size == lastLayoutSize, lastLayoutSize.width > 0 { return }
-        lastLayoutSize = bounds.size
-        super.layout()
-    }
-
-    override func setFrameSize(_ newSize: NSSize) {
-        lastLayoutSize = newSize
-        super.setFrameSize(newSize)
-    }
-
-    override func viewDidMoveToWindow() {
-        super.viewDidMoveToWindow()
-        if window != nil, pendingFocus {
-            DispatchQueue.main.async { [weak self] in self?.replayPendingFocus() }
-        }
-    }
-
-    func requestFocus() {
-        pendingFocus = true
-        DispatchQueue.main.async { [weak self] in self?.replayPendingFocus() }
-    }
-
-    private func replayPendingFocus() {
-        guard pendingFocus, let window, !isHiddenOrHasHiddenAncestor else { return }
-        if window.firstResponder !== self {
-            window.makeFirstResponder(self)
-        }
-        pendingFocus = false
-    }
+private extension Comparable {
+    func clamped(to range: ClosedRange<Self>) -> Self { min(max(self, range.lowerBound), range.upperBound) }
 }
 
 /// The terminal surface for SwiftUI, mounted directly without `@ObservedObject TerminalViewState`
@@ -425,12 +397,16 @@ public struct SoltzTerminalView: NSViewRepresentable {
 
         override public var isFlipped: Bool { true }
 
+        /// Where the terminal is in it: two points in from every edge, Ghostty's own `window-padding`.
+        private var room: NSRect { bounds.width > 4 && bounds.height > 4 ? bounds.insetBy(dx: 2, dy: 2) : .zero }
+
         func attach(model: SoltzTerminalModel) {
             guard self.model !== model else { return }
             if self.model.view.superview === self {
                 self.model.view.removeFromSuperview()
             }
             self.model = model
+            if window != nil { model.appeared = true }
             if model.view.superview !== self {
                 model.view.removeFromSuperview()
                 addSubview(model.view)
@@ -463,6 +439,14 @@ public struct SoltzTerminalView: NSViewRepresentable {
             if unseen { isHidden = true }
         }
 
+        override public func viewDidMoveToWindow() {
+            super.viewDidMoveToWindow()
+            // The keys it was asked to take before it was in a window (`SoltzTerminalModel.focus`).
+            guard window != nil else { return }
+            model.appeared = true
+            DispatchQueue.main.async { [model] in model.refocus() }
+        }
+
         override public func viewWillMove(toWindow newWindow: NSWindow?) {
             if newWindow == nil {
                 NSObject.cancelPreviousPerformRequests(withTarget: self, selector: #selector(hide), object: nil)
@@ -478,11 +462,15 @@ public struct SoltzTerminalView: NSViewRepresentable {
                 NSObject.cancelPreviousPerformRequests(withTarget: self, selector: #selector(settle), object: nil)
                 // But its first size it gets: a shell started in a pane not yet seen (a tab reopened at launch)
                 // otherwise prints for a terminal of no size, and its prompt stands rows down once the pane is shown.
-                if model.view.frame.isEmpty, size.width > 0, size.height > 0 { model.view.frame = bounds }
+                if model.view.frame.isEmpty, size.width > 0, size.height > 0 { model.view.frame = room }
                 return
             }
             NSObject.cancelPreviousPerformRequests(withTarget: self, selector: #selector(settle), object: nil)
-            let held = !inLiveResize && NSEvent.pressedMouseButtons == 0 && animated
+            // The terminal takes a size that has stood, and not each one a glide or a drag goes through: its program
+            // is told of every size it takes and draws again for it, and what a shell drew for a size the terminal
+            // has left by then wraps where it was not meant to. A prompt with the time at its right was left
+            // behind so for each column of a divider's drag, and every one stayed in the scrollback.
+            let held = animated || inLiveResize || NSEvent.pressedMouseButtons != 0
             if held, model.view.frame.width > 0 {
                 perform(#selector(settle), with: nil, afterDelay: 0.05, inModes: [.common])
             } else {
@@ -492,7 +480,7 @@ public struct SoltzTerminalView: NSViewRepresentable {
 
         @objc private func settle() {
             guard !unseen else { return }
-            if model.view.frame != bounds { model.view.frame = bounds }
+            if model.view.frame != room { model.view.frame = room }
         }
 
         override public func hitTest(_ point: NSPoint) -> NSView? {

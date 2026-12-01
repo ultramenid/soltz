@@ -771,7 +771,7 @@ private struct SessionRowView: View {
                         .transition(Theme.arrival)
                 } else if let agent, !ended {
                     // Where Close comes under the pointer, as a tab's state is.
-                    AgentMark(agent: agent, size: 10, weight: .medium).transition(Theme.arrival)
+                    AgentMark(agent: agent, program: workspace.program(in: row.map(\.id)), size: 10).transition(Theme.arrival)
                 }
             }
             .frame(width: Theme.paneButton)

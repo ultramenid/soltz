@@ -13,13 +13,12 @@ terminal and file transfer were removed, and the project was renamed. Source fil
 
 ## Third-party software built into the app
 
-- **Ghostty** (terminal engine), Copyright © Mitchell Hashimoto and Ghostty contributors, MIT License.
-  https://github.com/ghostty-org/ghostty
-- **libghostty-spm** (Swift package and prebuilt build of Ghostty's library, with patches), Copyright © Lakr233,
-  MIT License. https://github.com/Lakr233/libghostty-spm
-- **DisplayLink**, Copyright © Lakr233, MIT License. https://github.com/Lakr233/DisplayLink
-- **bash-preexec** (in the terminal engine's shell integration), Copyright © Ryan Caloras and contributors,
-  MIT License. https://github.com/rcaloras/bash-preexec
+- **Ghostty** (its terminal-state library, `libghostty-vt`), Copyright © Mitchell Hashimoto and Ghostty
+  contributors, MIT License. https://github.com/ghostty-org/ghostty. Built into that library: **simdutf**
+  (Apache-2.0 / MIT), **Highway** (Apache-2.0 / BSD-3-Clause) and **Wuffs** (Apache-2.0), each under its own licence.
+- **JetBrains Mono**, with Nerd Fonts' symbols (the terminal's built-in font), Copyright 2020 The JetBrains Mono
+  Project Authors, SIL Open Font License 1.1; the licence is beside the font in the app.
+  https://github.com/JetBrains/JetBrainsMono, https://github.com/ryanoasis/nerd-fonts
 - **Rust crates** listed in `core/crates/soltz-core/Cargo.lock`, among them russh and russh-sftp (Apache-2.0),
   tokio (MIT), rustls (Apache-2.0 / ISC / MIT), ring (Apache-2.0 and ISC), the RustCrypto crates (Apache-2.0 / MIT)
   and uniffi (MPL-2.0), each under the licence named in its own package.

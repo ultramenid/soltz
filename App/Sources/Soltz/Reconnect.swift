@@ -12,13 +12,20 @@ enum Backoff {
         while delays.reduce(.zero, +) < .seconds(180) { delays.append(.seconds(10)) }
         return delays
     }()
-    /// `SLOW_RETRY_MS`: every wait after the fast phase, with no end.
+    /// `SLOW_RETRY_MS`: the first wait after the fast phase.
     static let slowRetry = Duration.seconds(30)
+    /// Divergence: upstream waits `slowRetry` every time, with no end. Here each wait is twice the last up to this one,
+    /// still with no end: a host gone for the night is asked 12 times an hour, not 120, each a handshake. The app
+    /// coming to the front, the network coming back and the pane's Reconnect start the schedule over (`run`).
+    static let slowestRetry = Duration.seconds(300)
     /// `CATCH_UP_DELAYS_MS`: a tab that never connected gets only these when the network returns, then its error again.
     static let catchUpDelays: [Duration] = [.milliseconds(300), .seconds(2), .seconds(5)]
 
     /// `retryDelay`
-    static func retryDelay(_ step: Int) -> Duration { fastDelays.indices.contains(step) ? fastDelays[step] : slowRetry }
+    static func retryDelay(_ step: Int) -> Duration {
+        if fastDelays.indices.contains(step) { return fastDelays[step] }
+        return min(slowRetry * (1 << min(step - fastDelays.count, 8)), slowestRetry)
+    }
 
     /// What the pane says while it waits (upstream `reconnectWait`); nil shows the connect steps.
     enum Wait { case offline, slow }
@@ -96,7 +103,7 @@ enum Backoff {
             if stopsRetrying(error) { return .stopped(error) }
             step += 1
             if let catchUp, step >= catchUp.count { return .stopped(error) }
-            setWait(catchUp == nil && retryDelay(step) == slowRetry ? .slow : nil)
+            setWait(catchUp == nil && retryDelay(step) >= slowRetry ? .slow : nil)
         }
     }
 }

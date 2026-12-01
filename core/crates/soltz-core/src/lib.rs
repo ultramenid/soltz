@@ -39,6 +39,10 @@ lenient!(
     tls,
 );
 
+/// The helper that starts local shells (`Soltz Shells`), and the app's end of it.
+#[cfg(target_os = "macos")]
+pub use local::shells;
+
 /// One process-wide runtime, usable from any thread (the PTY reader is a plain thread).
 mod async_runtime {
     use std::future::Future;

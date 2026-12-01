@@ -148,13 +148,12 @@ How Soltz treats what you give it:
 
 ### What you trust
 
-- The **terminal engine** is [Ghostty](https://github.com/ghostty-org/ghostty), taken as a prebuilt library from
-  [libghostty-spm](https://github.com/Lakr233/libghostty-spm), a third-party package that builds Ghostty with its
-  own patches. That library runs inside the app, so it sees your keystrokes and the terminal's output. It is pinned
-  twice: to one commit of the package (`Packages/SoltzTerminal/Package.swift`), and to the SHA-256 of the library
-  itself (`scripts/bundle-app.sh`, which refuses to build with any other). The pins make sure you get the same
-  binary every time; they do not make it reviewed: it is not built from source or audited here. To change that,
-  build it with the package's own `build.sh` from Ghostty's source and update the hash.
+- The **terminal** is [Ghostty](https://github.com/ghostty-org/ghostty)'s terminal-state library, `libghostty-vt`,
+  under a renderer of Soltz's own (`Packages/SoltzRender`). The library runs inside the app, so it sees the
+  terminal's output and encodes your keystrokes. It is built from Ghostty's source, not downloaded built:
+  `scripts/build-vt.sh` fetches the one commit it names, refuses any other or a changed checkout, and builds it with
+  Zig, which fetches what Ghostty depends on by the hashes Ghostty lists. So what you get is that commit's code;
+  it is not audited here. The font a terminal has when none is chosen, JetBrains Mono, comes from the same source.
 - The **SSH implementation** is [russh](https://github.com/Eugeny/russh), with the versions in
   `core/crates/soltz-core/Cargo.lock` (builds use exactly those: `--locked`).
 - Builds are **not signed with an Apple Developer ID** and not notarized.

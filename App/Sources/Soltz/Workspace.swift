@@ -348,6 +348,12 @@ final class Workspace {
         return [.asking, .working].first(where: agents.contains) ?? agents.first
     }
 
+    /// Which agent that one is (`TerminalSession.program`).
+    func program(in ids: [String]) -> String? {
+        let shown = agent(in: ids)
+        return ids.lazy.compactMap { self.sessions[$0] }.first { $0.agent == shown }?.program
+    }
+
     /// Names a session, on this Mac only; a blank name gives it back the one it had by itself.
     func rename(_ sessionId: String, to name: String) {
         let name = name.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -369,6 +375,14 @@ final class Workspace {
         guard !tabs.isEmpty else { return }
         let index = tabs.firstIndex { $0.id == layout.activeSplitTabId } ?? 0
         activate(tabs[((index + offset) % tabs.count + tabs.count) % tabs.count].id)
+    }
+
+    /// ⌘1 to ⌘8: that tab of the strip, if there is one; ⌘9: the last, as in Safari and Terminal.
+    func selectTab(number: Int) {
+        let strip = tabs
+        let index = number == 9 ? strip.count - 1 : number - 1
+        guard strip.indices.contains(index) else { return }
+        activate(strip[index].id)
     }
 
     func togglePin(_ tabId: String) {

@@ -104,10 +104,11 @@ public final class TransferQueue {
     /// Where "Edit on This Mac" keeps its copies: each in a folder of its own, removed when its editing ends.
     private static let editsFolder = FileManager.default.temporaryDirectory.appending(path: "Soltz Edits")
     /// Once per launch, before any edit of this one: the copies of hosts' files an earlier run left behind (a crash,
-    /// a quit mid-edit). Swept asynchronously so init never blocks the main thread.
+    /// a quit mid-edit). Named now and removed in the background, so init never blocks the main thread. Only those:
+    /// the whole folder removed in the background took an edit begun meanwhile with it.
     private static let sweptEdits: Void = {
-        let folder = editsFolder
-        Task.detached(priority: .utility) { try? FileManager.default.removeItem(at: folder) }
+        let stale = (try? FileManager.default.contentsOfDirectory(at: editsFolder, includingPropertiesForKeys: nil)) ?? []
+        Task.detached(priority: .utility) { for copy in stale { try? FileManager.default.removeItem(at: copy) } }
     }()
 
     /// Marks what came from a host as downloaded, as a browser does its downloads, so macOS checks an app or a
@@ -193,18 +194,14 @@ public final class TransferQueue {
                 defer { ticker.cancel() }
                 for await _ in watcher.events {
                     guard let self, let remote else { break }
-                    // One upload of a file at a time: a save during one goes up when it ends.
-                    guard upload.flatMap({ self[$0] })?.settled != false else {
-                        Task.detached(priority: .utility) {
-                            try? await Task.sleep(for: .milliseconds(50))
-                            watcher.nudge()
-                        }
-                        continue
-                    }
+                    // One upload of a file at a time: a save during one goes up when it ends, which is when the
+                    // upload itself says so (below). Asked after every 50 ms instead, a stalled upload was twenty
+                    // wakes a second for as long as it hung.
+                    guard upload.flatMap({ self[$0] })?.settled != false else { continue }
                     guard let entry = try? LocalFileProvider.entry(at: copy), entry.modified != saved else { continue }
                     saved = entry.modified
                     upload = self.enqueue([entry], from: local, to: remote, into: Paths.parent(item.path) ?? "/",
-                                          replace: true, onDone: nil).first
+                                          replace: true, onDone: { watcher.nudge() }, onFailed: { watcher.nudge() }).first
                 }
             }
         }, onFailed: { [weak self] in

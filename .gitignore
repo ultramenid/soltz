@@ -4,6 +4,9 @@
 target/
 # Built by scripts/build-core.sh
 Packages/SoltzCore/SoltzCoreFFI.xcframework/
+# Built by scripts/build-vt.sh
+Packages/SoltzVT/GhosttyVt.xcframework/
+Packages/SoltzRender/Sources/SoltzRender/Fonts/
 
 # Xcode and SwiftPM
 .swiftpm/

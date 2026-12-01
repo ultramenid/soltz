@@ -406,6 +406,31 @@ private func items(_ names: String...) -> [FileEntry] {
         }
     }
 
+    /// A save while the last one is still going up waits for it, and goes up when it ends: the upload's end says so,
+    /// the watcher's own check (every 15 s here) being too far off to be what did.
+    @Test func aSaveDuringAnUploadGoesUpWhenItEnds() async throws {
+        let host = ScriptedRemote()
+        let opened = Recorder<URL>()
+        queue.edit(FileEntry(name: "notes.txt", path: "/srv/notes.txt"), on: host) { opened.add($0) }
+        host.send("notes.txt", .finish) // the copy to this Mac
+        try await until("opened") { opened.all.count == 1 }
+        let copy = opened.all[0]
+        defer { try? FileManager.default.removeItem(at: copy.deletingLastPathComponent()) }
+        // Saved until one is seen: the watcher starts a moment after the editor has the file.
+        var saves = 0
+        try await until("the first save going up") {
+            saves += 1
+            try? Data("save \(saves)".utf8).write(to: copy, options: .atomic)
+            return host.started.count == 2
+        }
+        try Data("the last save".utf8).write(to: copy, options: .atomic)
+        try await Task.sleep(for: .milliseconds(100))
+        #expect(host.started.count == 2, "one upload of a file at a time")
+        host.send("notes.txt", .finish)
+        try await until("the save made meanwhile going up") { host.started.count == 3 }
+        host.send("notes.txt", .finish)
+    }
+
     @Test func anEditedFileGoesBackOnEachSave() async throws {
         try await withTempDir { dir in
             let host = LocalFileProvider() // stands for a host: `edit` only copies through the queue

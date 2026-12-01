@@ -46,6 +46,10 @@ final class TerminalSession {
     var agent: Agent? { asks && marked != nil ? .asking : marked }
     enum Agent: String { case working, waiting, asking }
     private var marked: Agent?
+    /// Which agent it is, by the name it is started with (`Front.agent`), read when its mark first shows: the program
+    /// in front then is the one that set the title. Nil for one on a host, whose programs are the host's, and for one
+    /// started some other way: its mark is the sparkle.
+    var program: String?
     private var asks = false
     /// The agent stopped working, and the terminal's program called for the user (`SoltzTerminalModel.onCall`): what
     /// the user is notified of (`Workspace.watchAgent`).
@@ -153,6 +157,7 @@ final class TerminalSession {
         }
         if marked != agent {
             let stopped = marked == .working
+            if (marked == nil) != (agent == nil) { program = agent == nil ? nil : front?.agent }
             marked = agent
             if agent == .working { called = false }
             if stopped { onStopped?() }

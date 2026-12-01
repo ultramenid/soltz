@@ -61,11 +61,14 @@ extension Workspace {
     func connectArgs(for host: Connection, login: Login) throws -> JSONObject {
         // Upstream `firstHopConnection`: the first jump host's saved connection (none if it is gone), else the host.
         let firstHop = host.jumpHosts.first.map { jump in connections.first { $0.id == jump.connectionID } } ?? host
+        // Divergence: upstream's balanced is 3 s and its tolerant 5. A keepalive is sent on a connection nothing came
+        // over for that long, so every idle session woke the radio twenty times a minute; these wake it six and
+        // four. What it costs is how soon a dead link is told (the interval times the count): Fast is still upstream's.
         let (interval, max): (Int64, Int64) = switch host.keepalivePreset ?? .balanced {
         case .fast: (2, 2)
-        case .tolerant: (5, 4)
+        case .tolerant: (15, 4)
         case .off: (0, 0)
-        default: (3, 3)
+        default: (10, 3)
         }
         let jumps = try jumpHosts(of: host)
         return [

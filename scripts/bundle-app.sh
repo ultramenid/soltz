@@ -7,6 +7,9 @@ set -eu
 
 root="$(cd "$(dirname "$0")/.." && pwd)"
 [ -d "$root/Packages/SoltzCore/SoltzCoreFFI.xcframework" ] || sh "$root/scripts/build-core.sh"
+# The terminal's library is built here, from Ghostty's source at the commit pinned in build-vt.sh (README, "What you
+# trust"): nothing is built or linked from a checkout that is not that commit, unchanged.
+bash "$root/scripts/build-vt.sh"
 
 # SOLTZ_HARNESS=1 builds the test harnesses in (--smoke, --e2e, --snapshot) and makes build/test.noindex/SoltzTest.app, with its
 # own bundle id so a test run never shares settings with the real app. The app people run has none of them.
@@ -20,16 +23,6 @@ else
 fi
 
 cd "$root/App"
-# The terminal engine is a prebuilt library from a third party (README, "What you trust"). Its bytes are pinned here,
-# in this repository, beside the commit pin in Packages/SoltzTerminal/Package.swift: nothing is built or linked if the
-# library that was downloaded is not the one this pin was made for, whatever the package's own manifest says.
-ghostty_sha256=a5f828c89be73e8e5b104dc9bfd91b0ec845ec5228152e66cde63029fde22bf1
-swift package resolve
-ghostty="$root/App/.build/artifacts/libghostty-spm/libghostty/GhosttyKit.xcframework/macos-arm64_x86_64/libghostty.a"
-if [ "$(shasum -a 256 "$ghostty" | cut -d' ' -f1)" != "$ghostty_sha256" ]; then
-  echo "error: $ghostty is not the pinned terminal engine build; not building" >&2
-  exit 1
-fi
 # shellcheck disable=SC2086
 swift build -c release $flags
 # shellcheck disable=SC2086
@@ -38,7 +31,7 @@ bin="$(swift build -c release $flags --show-bin-path)"
 rm -rf "$app"
 mkdir -p "$app/Contents/MacOS" "$app/Contents/Resources"
 cp "$bin/Soltz" "$app/Contents/MacOS/Soltz"
-# SwiftPM resource bundles (libghostty's terminfo and shell integration); it looks in Contents/Resources first.
+# SwiftPM resource bundles (the terminal's built-in font); it looks in Contents/Resources first.
 for bundle in "$bin"/*.bundle; do
   [ -d "$bundle" ] && cp -R "$bundle" "$app/Contents/Resources/"
 done
@@ -78,9 +71,9 @@ cat >"$app/Contents/Info.plist" <<'PLIST'
 	<key>CFBundlePackageType</key>
 	<string>APPL</string>
 	<key>CFBundleShortVersionString</key>
-	<string>0.4.0</string>
+	<string>0.5.0</string>
 	<key>CFBundleVersion</key>
-	<string>4</string>
+	<string>5</string>
 	<key>LSApplicationCategoryType</key>
 	<string>public.app-category.developer-tools</string>
 	<key>LSMinimumSystemVersion</key>
@@ -111,6 +104,41 @@ cat >"$app/Contents/Info.plist" <<'PLIST'
 PLIST
 
 [ -z "${SOLTZ_HARNESS:-}" ] || plutil -replace CFBundleIdentifier -string app.soltz.mac.test "$app/Contents/Info.plist"
+
+# Soltz Shells, the helper the app's local shells are started by (core/crates/soltz-core/src/local/shells.rs):
+# launchd starts it apart from the app, so what runs in a pane, an agent or a build, is billed to it in the battery
+# menu and not to the app. A bundle of its own, so macOS names it, and signed before the app that holds it.
+crate="$root/core/crates/soltz-core"
+(cd "$crate" && RUSTFLAGS="${RUSTFLAGS:-} --remap-path-prefix=$HOME=~" \
+  cargo build --locked --release --bin soltz-shells --target aarch64-apple-darwin)
+helper="$app/Contents/Helpers/Soltz Shells.app"
+mkdir -p "$helper/Contents/MacOS" "$helper/Contents/Resources"
+cp "$crate/target/aarch64-apple-darwin/release/soltz-shells" "$helper/Contents/MacOS/Soltz Shells"
+cp "$root/App/Icon/AppIcon.icns" "$helper/Contents/Resources/"
+cat >"$helper/Contents/Info.plist" <<'PLIST'
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+	<key>CFBundleExecutable</key>
+	<string>Soltz Shells</string>
+	<key>CFBundleIconFile</key>
+	<string>AppIcon</string>
+	<key>CFBundleIdentifier</key>
+	<string>app.soltz.mac.shells</string>
+	<key>CFBundleName</key>
+	<string>Soltz Shells</string>
+	<key>CFBundlePackageType</key>
+	<string>APPL</string>
+	<key>LSBackgroundOnly</key>
+	<true/>
+	<key>LSMinimumSystemVersion</key>
+	<string>27.0</string>
+</dict>
+</plist>
+PLIST
+[ -z "${SOLTZ_HARNESS:-}" ] || plutil -replace CFBundleIdentifier -string app.soltz.mac.test.shells "$helper/Contents/Info.plist"
+codesign --force --options runtime --sign - "$helper"
 
 # Ad hoc: the Keychain then asks for the vault key again after every rebuild ("Always Allow" is remembered per
 # build). Only an Apple-issued certificate changes that; a self-signed one was tried and is asked just the same.

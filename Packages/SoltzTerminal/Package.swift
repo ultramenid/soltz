@@ -10,18 +10,13 @@ let package = Package(
         .executable(name: "SoltzTerminalDemo", targets: ["SoltzTerminalDemo"]),
     ],
     dependencies: [
-        // Ghostty upstream 56de3f0f6786 as a prebuilt xcframework (host-managed I/O patch carried by the package),
-        // version 2.2.2026112401. Pinned by commit, not by tag: a tag can be moved to other code, a commit cannot,
-        // and the commit's manifest holds the checksum of the binary it downloads. See README, "What you trust".
-        .package(url: "https://github.com/Lakr233/libghostty-spm.git", revision: "df874b7f276f03e6341199af49a8c040fc045251"),
+        .package(path: "../SoltzRender"),
+        .package(path: "../SoltzVT"),
     ],
     targets: [
         .target(
             name: "SoltzTerminal",
-            dependencies: [
-                .product(name: "GhosttyTerminal", package: "libghostty-spm"),
-                .product(name: "GhosttyKit", package: "libghostty-spm"),
-            ]
+            dependencies: ["SoltzRender", "SoltzVT"]
         ),
         .executableTarget(name: "SoltzTerminalDemo", dependencies: ["SoltzTerminal"]),
         .testTarget(

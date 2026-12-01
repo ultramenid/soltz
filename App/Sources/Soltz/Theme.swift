@@ -121,80 +121,39 @@ struct DragChip: View {
     }
 }
 
-/// An agent in a session's shell (`TerminalSession.agent`), where the session's state is: in the tint and breathing
-/// while it works, quiet while it waits, and an orange question while it asks the user something. Reduce Motion
-/// stills it; still in test runs too.
+/// An agent in a session's shell (`TerminalSession.agent`), where the session's state is: in the tint while it works,
+/// quiet while it waits, and an orange question while it asks the user something. It stands still: breathing at the
+/// display's rate it cost the window server a third of a core for as long as an agent worked.
 struct AgentMark: View {
     let agent: TerminalSession.Agent
+    /// Which agent it is, where that is known (`TerminalSession.program`): its own glyph is its mark then
+    /// (`AgentGlyph`), in the same colours, and the sparkle is the mark of one that is not known.
+    var program: String?
     var size: CGFloat = 10
-    var weight: NSFont.Weight = .medium
-    var paused = false
+    var weight: Font.Weight = .medium
 
     var body: some View {
         Group {
-            if agent == .working && Theme.motion != nil && !paused {
-                BreathingSparkle(size: size, weight: weight)
+            if agent != .asking, let glyph = program.flatMap(AgentGlyph.image) {
+                Image(nsImage: glyph).resizable().frame(width: size + 1, height: size + 1)
             } else {
                 Image(systemName: agent == .asking ? "questionmark.circle.fill" : "sparkle")
-                    .foregroundStyle(agent == .asking ? AnyShapeStyle(.orange) : agent == .working ? AnyShapeStyle(.tint) : AnyShapeStyle(.secondary))
+                    .font(agent == .working ? .system(size: size, weight: weight) : nil) // at work, the size it breathed at
                     .contentTransition(.symbolEffect(.replace))
             }
         }
-        .fixedSize() // the symbol's size: an AppKit view would take all the room it is offered
-        .accessibilityLabel("Agent \(agent.rawValue)")
-    }
-}
-
-/// A lightweight SF Symbol `NSImageView` whose Core Animation layer pulses in the render server (0% main-thread CPU
-/// per frame, without a nested `NSHostingView`).
-private struct BreathingSparkle: NSViewRepresentable {
-    let size: CGFloat
-    let weight: NSFont.Weight
-
-    func makeNSView(context _: Context) -> Host { Host(size: size, weight: weight) }
-
-    func updateNSView(_ view: Host, context _: Context) {
-        view.configure(size: size, weight: weight)
-    }
-
-    final class Host: NSImageView {
-        private var configuredSize: CGFloat = 0
-        private var configuredWeight: NSFont.Weight = .regular
-
-        init(size: CGFloat, weight: NSFont.Weight) {
-            super.init(frame: .zero)
-            wantsLayer = true
-            imageScaling = .scaleNone
-            contentTintColor = .controlAccentColor
-            configure(size: size, weight: weight)
+        .foregroundStyle(agent == .asking ? AnyShapeStyle(.orange) : agent == .working ? AnyShapeStyle(.tint) : AnyShapeStyle(.secondary))
+        // One bounce as it starts to ask, and as it stops: a mark that changed is seen to. Over in a third of a
+        // second, so it is no motion for as long as a state lasts.
+        .keyframeAnimator(initialValue: 1.0, trigger: Theme.motion != nil && agent == .asking) { mark, scale in
+            mark.scaleEffect(scale)
+        } keyframes: { _ in
+            SpringKeyframe(1.3, duration: 0.12)
+            SpringKeyframe(1.0, duration: 0.22)
         }
-
-        @available(*, unavailable) required init?(coder _: NSCoder) { nil }
-
-        func configure(size: CGFloat, weight: NSFont.Weight) {
-            guard configuredSize != size || configuredWeight != weight else { return }
-            configuredSize = size
-            configuredWeight = weight
-            let config = NSImage.SymbolConfiguration(pointSize: size, weight: weight)
-            image = NSImage(systemSymbolName: "sparkle", accessibilityDescription: nil)?.withSymbolConfiguration(config)
-            invalidateIntrinsicContentSize()
-        }
-
-        override func viewDidMoveToWindow() {
-            super.viewDidMoveToWindow()
-            pulse() // a layer taken off screen drops its animations
-        }
-
-        private func pulse() {
-            wantsLayer = true
-            layer?.removeAnimation(forKey: "breathe")
-            guard window != nil else { return }
-            let fade = CABasicAnimation(keyPath: "opacity")
-            (fade.fromValue, fade.toValue) = (1, 0.4)
-            (fade.duration, fade.autoreverses, fade.repeatCount) = (0.9, true, .infinity)
-            fade.timingFunction = CAMediaTimingFunction(name: .easeInEaseOut)
-            layer?.add(fade, forKey: "breathe")
-        }
+        .fixedSize()
+        .help("\(program ?? "Agent"): \(agent.rawValue)")
+        .accessibilityLabel("\(program ?? "Agent") \(agent.rawValue)")
     }
 }
 

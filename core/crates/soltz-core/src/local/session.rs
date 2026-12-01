@@ -27,6 +27,9 @@ const EXIT_REAP_WAIT: Duration = Duration::from_secs(2);
 /// and took 160 MB/s; asked again at once, the next is there within microseconds, and it takes 270.
 #[cfg(target_os = "macos")]
 const READ_RETRIES: u32 = 100;
+/// The kilobyte macOS hands over a read: a read that long has more behind it.
+#[cfg(target_os = "macos")]
+const PTY_READ: usize = 1024;
 
 /// Makes the pty not block, and returns a descriptor of its own to wait on: the reader and the writer share
 /// the pty's one open file, so neither blocks in it any more, and both wait here instead (`wait_for`). Not the
@@ -101,6 +104,44 @@ fn close_console_on_exit(child: &SharedChild, master: SharedMaster) {
     });
 }
 
+/// A directory that has since been removed would fail the spawn outright;
+/// starting in the default one beats not starting at all.
+fn existing(cwd: Option<String>) -> Option<String> {
+    cwd.filter(|d| std::path::Path::new(d).is_dir())
+}
+
+/// A pty and a shell on it, started by the app itself.
+fn spawn_here(
+    program: &str,
+    args: &[String],
+    env: &[(String, String)],
+    cwd: Option<String>,
+    size: PtySize,
+) -> Result<(Box<dyn portable_pty::MasterPty + Send>, Box<dyn portable_pty::Child + Send + Sync>), String> {
+    let pair = native_pty_system()
+        .openpty(size)
+        .map_err(|e| format!("Failed to open PTY: {e}"))?;
+    let cmd = if flatpak::spawns_on_host() {
+        flatpak::host_command(program, args, env, cwd.as_deref())
+    } else {
+        let mut c = CommandBuilder::new(program);
+        c.args(args);
+        for (k, v) in env {
+            c.env(k, v);
+        }
+        if let Some(dir) = existing(cwd) {
+            c.cwd(dir);
+        }
+        c
+    };
+    let child = pair
+        .slave
+        .spawn_command(cmd)
+        .map_err(|e| format!("Failed to spawn shell: {e}"))?;
+    // The slave is dropped here, in the parent, so EOF propagates when the child exits.
+    Ok((pair.master, child))
+}
+
 pub struct LocalSessionManager {
     sessions: Arc<Mutex<HashMap<String, LocalSession>>>,
 }
@@ -133,16 +174,6 @@ impl LocalSessionManager {
         cwd: Option<String>,
         shell_integration_enabled: bool,
     ) -> Result<(), String> {
-        let pty_system = native_pty_system();
-        let pair = pty_system
-            .openpty(PtySize {
-                rows,
-                cols,
-                pixel_width: 0,
-                pixel_height: 0,
-            })
-            .map_err(|e| format!("Failed to open PTY: {e}"))?;
-
         let shell = shell.unwrap_or_else(|| {
             #[cfg(windows)]
             {
@@ -192,43 +223,41 @@ impl LocalSessionManager {
         };
         env.push(("TERM".into(), "xterm-256color".into()));
 
-        let cmd = if flatpak::spawns_on_host() {
-            flatpak::host_command(&program, &args, &env, cwd.as_deref())
-        } else {
-            let mut c = CommandBuilder::new(&program);
-            c.args(&args);
-            for (k, v) in &env {
-                c.env(k, v);
-            }
-            // A directory that has since been removed would fail the spawn outright;
-            // starting in the default one beats not starting at all.
-            if let Some(dir) = cwd.filter(|d| std::path::Path::new(d).is_dir()) {
-                c.cwd(dir);
-            }
-            c
+        let size = PtySize {
+            rows,
+            cols,
+            pixel_width: 0,
+            pixel_height: 0,
+        };
+        // Started by Soltz Shells where it is beside the app (`shells`), so what runs in the pane is not billed
+        // to the app; with the app's whole environment, as a shell it starts itself has.
+        #[cfg(target_os = "macos")]
+        let helped = super::shells::running().map(|shells| {
+            let mut whole: Vec<(String, String)> = std::env::vars_os()
+                .filter_map(|(k, v)| Some((k.into_string().ok()?, v.into_string().ok()?)))
+                .filter(|(k, _)| !env.iter().any(|(e, _)| e == k))
+                .collect();
+            whole.extend(env.iter().cloned());
+            shells.spawn(&program, &args, whole, existing(cwd.clone()), size)
+        });
+        #[cfg(not(target_os = "macos"))]
+        let helped = None;
+        let (master, child) = match helped {
+            Some(spawned) => spawned?,
+            None => spawn_here(&program, &args, &env, cwd, size)?,
         };
 
-        let child = pair
-            .slave
-            .spawn_command(cmd)
-            .map_err(|e| format!("Failed to spawn shell: {e}"))?;
-
-        // Drop slave in parent so EOF propagates when child exits
-        drop(pair.slave);
-
-        let mut reader = pair
-            .master
+        let mut reader = master
             .try_clone_reader()
             .map_err(|e| format!("Failed to clone PTY reader: {e}"))?;
 
-        let mut writer = pair
-            .master
+        let mut writer = master
             .take_writer()
             .map_err(|e| format!("Failed to take PTY writer: {e}"))?;
 
         #[cfg(target_os = "macos")]
-        let pty = unblock(&*pair.master);
-        let master = Arc::new(Mutex::new(Some(pair.master)));
+        let pty = unblock(&*master);
+        let master = Arc::new(Mutex::new(Some(master)));
         let child = Arc::new(Mutex::new(child));
         #[cfg(windows)]
         close_console_on_exit(&child, Arc::clone(&master));
@@ -258,15 +287,17 @@ impl LocalSessionManager {
         std::thread::spawn(move || {
             let mut buf = vec![0u8; 32 * 1024];
             #[cfg(target_os = "macos")]
-            let mut misses = 0;
+            let (mut misses, mut full) = (0, false);
             loop {
                 match reader.read(&mut buf) {
-                    // Nothing yet (the pty does not block, see `unblock`): asked again, then slept for.
+                    // Nothing yet (the pty does not block, see `unblock`): asked again, then slept for. Asked again
+                    // only after a full read, which is a stream: after a prompt, an echo or a spinner's frame the
+                    // hundred reads found nothing, after every one of them.
                     #[cfg(target_os = "macos")]
                     Err(e) if matches!(e.kind(), std::io::ErrorKind::WouldBlock | std::io::ErrorKind::Interrupted) => {
                         misses += 1;
                         match &pty_r {
-                            Some(pty) if misses > READ_RETRIES => {
+                            Some(pty) if !full || misses > READ_RETRIES => {
                                 wait_for(pty, libc::POLLIN, -1);
                                 misses = 0;
                             }
@@ -288,6 +319,7 @@ impl LocalSessionManager {
                         #[cfg(target_os = "macos")]
                         {
                             misses = 0;
+                            full = n >= PTY_READ;
                         }
                         if let Some(ref stream) = cached_stream {
                             stream.output(&buf[..n]);

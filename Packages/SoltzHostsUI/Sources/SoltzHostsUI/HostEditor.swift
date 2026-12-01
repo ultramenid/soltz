@@ -566,12 +566,12 @@ public struct HostEditor: View {
         }
     }
 
-    /// Upstream `KEEPALIVE_PRESETS` labels with their detection times.
+    /// Upstream `KEEPALIVE_PRESETS` labels with their detection times (`Workspace.connectArgs` has the times).
     static func title(_ preset: KeepalivePreset) -> String {
         switch preset {
         case .fast: "Fast (~4 s)"
-        case .balanced: "Balanced (~9 s)"
-        case .tolerant: "Tolerant (~20 s)"
+        case .balanced: "Balanced (~30 s)"
+        case .tolerant: "Tolerant (~60 s)"
         case .off: "Off"
         default: preset.rawValue
         }

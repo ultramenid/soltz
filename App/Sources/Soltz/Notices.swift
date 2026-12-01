@@ -22,8 +22,14 @@ extension Workspace {
         noticeTaps = taps
         notify = { id, notice in
             // The badge is the Dock icon's count (`noticed`): the system shows it only to an app allowed one.
-            center.requestAuthorization(options: [.alert, .sound, .badge]) { allowed, _ in
-                guard allowed else { return }
+            center.requestAuthorization(options: [.alert, .sound, .badge]) { allowed, error in
+                guard allowed else {
+                    // An error is the system's own refusal, with nothing asked of the user: it gives no notifications
+                    // to a build without an Apple-issued signature, as ours is. The Dock icon calls them then. None
+                    // is the user's "Don't Allow", and is left at that.
+                    if error != nil { DispatchQueue.main.async { NSApp.requestUserAttention(.informationalRequest) } }
+                    return
+                }
                 let content = UNMutableNotificationContent()
                 (content.title, content.subtitle, content.body, content.sound) = (notice.title, notice.host, notice.body, .default)
                 UNUserNotificationCenter.current().add(UNNotificationRequest(identifier: id, content: content, trigger: nil))
