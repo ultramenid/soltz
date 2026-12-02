@@ -131,11 +131,16 @@ if CommandLine.arguments.contains("--bench") {
 if let path = argument("--shot") {
     // What a real program wrote, recorded (`script -q bytes vim …`), in place of the sample: 80 by 24, as recorded.
     let recorded = argument("--bytes").flatMap { FileManager.default.contents(atPath: $0) }
-    let rows = recorded == nil ? sample.split(separator: "\r\n").count : 24
-    guard let terminal = VTTerminal(columns: 80, rows: UInt16(rows)), let frame = VTFrame(),
+    // --grid 98x29: the size it was recorded at (`stty size` there), for output laid out for it.
+    let grid = argument("--grid")?.split(separator: "x").compactMap { Int($0) }
+    let columns = grid?.first ?? 80
+    let rows = grid?.last ?? (recorded == nil ? sample.split(separator: "\r\n").count : 24)
+    guard let terminal = VTTerminal(columns: UInt16(columns), rows: UInt16(rows)), let frame = VTFrame(),
           let renderer = TerminalRenderer(fontName: fontName, lineHeight: lineHeight) else {
         fatalError("no terminal or no renderer")
     }
+    // The cell's size in pixels, which images are laid out by.
+    _ = terminal.resize(columns: UInt16(columns), rows: UInt16(rows), cellWidth: UInt32(renderer.cell.width), cellHeight: UInt32(renderer.cell.height))
     terminal.write(recorded ?? Data(sample.utf8))
     renderer.preedit = argument("--preedit") ?? ""
     // --shine 0.5: everything selected, and the light a copy sends across it half way over.
@@ -144,9 +149,13 @@ if let path = argument("--shot") {
         renderer.selection = (VTColor(red: 10, green: 96, blue: 255), VTColor(red: 255, green: 255, blue: 255)) // as the app's, in dark
         renderer.shine = shine
     }
-    renderer.prepare(frame, dirty: frame.update(from: terminal))
+    let dirty = frame.update(from: terminal)
+    for image in frame.images where renderer.needsPixels(image) {
+        terminal.withImagePixels(id: image.id) { renderer.upload(image, width: $0, height: $1, rgba: $2) }
+    }
+    renderer.prepare(frame, dirty: dirty)
     // Over a dark grey, as a pane's glass is, so the picture can be read.
-    guard let image = renderer.image(width: Int(renderer.cell.width) * 80, height: Int(renderer.cell.height) * rows,
+    guard let image = renderer.image(width: Int(renderer.cell.width) * columns, height: Int(renderer.cell.height) * rows,
                                      over: MTLClearColor(red: 0.16, green: 0.16, blue: 0.18, alpha: 1)),
           let png = NSBitmapImageRep(cgImage: image).representation(using: .png, properties: [:]) else { fatalError("no picture") }
     try png.write(to: URL(fileURLWithPath: path))
@@ -187,6 +196,7 @@ MainActor.assumeIsolated {
     ])
     // Written from a queue of its own: an answer comes on the thread that reads the shell, and a shell that asks
     // and does not read would stop it there, and so itself.
+    surface.withTerminal { $0.allowSharedMemoryImages() } // a shell on this Mac, as the app's local shells are
     let typed = DispatchQueue(label: "typed")
     surface.onInput = { bytes in typed.async { shell.write(bytes) } }
     surface.onResize = { shell.resize(columns: $0, rows: $1, width: $2, height: $3) }

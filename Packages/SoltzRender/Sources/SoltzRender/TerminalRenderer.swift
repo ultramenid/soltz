@@ -74,7 +74,13 @@ public final class TerminalRenderer {
     // Two, taken in turn: the last frame's may still be read by the GPU while this one's is written.
     private var buffers: [MTLBuffer?] = [nil, nil]
     private var turn = 0
-    private var count = 0
+    /// What the buffer holds: every row's backgrounds (`backs`), then their text and the tail (to `text`), then one
+    /// rectangle for each image, in `images`' order.
+    private var backs = 0, text = 0
+    /// The images on screen, in the order they are drawn, and a texture for each, kept for as long as the image is
+    /// on screen with the same pixels (its generation).
+    private var images: [VTImage] = []
+    private var textures: [UInt32: (generation: UInt64, texture: MTLTexture)] = [:]
 
     /// Compiles the shaders, which every renderer of the process then has: a few tens of milliseconds the first
     /// pane does not wait for if an app calls this at launch. From any thread.
@@ -157,14 +163,24 @@ public final class TerminalRenderer {
         }
         seenSwell = swell
 
-        count = rows.reduce(tail.count) { $0 + $1.backs.count + $1.marks.count }
+        // Images: the lines under where they were and where they are now, when the list or a picture changed.
+        if frame.imagesChanged {
+            touch((images + frame.images).map(place), in: &changed)
+            images = frame.images
+            let shown = Set(images.map(\.id))
+            textures = textures.filter { shown.contains($0.key) }
+        }
+
+        backs = rows.reduce(0) { $0 + $1.backs.count }
+        text = rows.reduce(backs + tail.count) { $0 + $1.marks.count }
+        let count = text + images.count
         let stride = MemoryLayout<Instance>.stride
         turn ^= 1
         if count * stride > buffers[turn]?.length ?? 0 {
             buffers[turn] = device.makeBuffer(length: max(count, 1024) * stride * 2, options: .storageModeShared)
         }
         guard let buffer = buffers[turn] else {
-            count = 0
+            (backs, text, images) = (0, 0, [])
             return changed
         }
         var offset = 0
@@ -177,7 +193,35 @@ public final class TerminalRenderer {
         for row in rows { put(row.backs) }
         for row in rows { put(row.marks) }
         put(tail)
+        put(images.map(place))
         return changed
+    }
+
+    /// An image's rectangle: where it is drawn, and which of its pixels (`uv`, its own pixels, corner to corner).
+    private func place(_ image: VTImage) -> Instance {
+        let (x, y) = (Float(image.column) * Float(cell.width) + Float(image.offsetX), Float(image.row) * Float(cell.height) + Float(image.offsetY))
+        let (left, top) = (Float(image.sourceX), Float(image.sourceY))
+        return Instance(rect: SIMD4(x, y, Float(image.width), Float(image.height)),
+                        uv: SIMD4(left, top, left + Float(image.sourceWidth), top + Float(image.sourceHeight)),
+                        color: SIMD4(repeating: 1), kind: SIMD4(4, 0, 0, 0))
+    }
+
+    /// The image's pixels are not those its texture has, or it has none: they are to be handed over (`upload`).
+    public func needsPixels(_ image: VTImage) -> Bool { textures[image.id]?.generation != image.generation }
+
+    /// An image's pixels, 4 bytes each, RGBA not premultiplied, into its texture: the one it had when the size is the
+    /// same (a browser's next frame), else a new one.
+    public func upload(_ image: VTImage, width: Int, height: Int, rgba: UnsafeRawBufferPointer) {
+        guard width > 0, height > 0, rgba.count >= width * height * 4, let bytes = rgba.baseAddress else { return }
+        var texture = textures[image.id]?.texture
+        if texture?.width != width || texture?.height != height {
+            let descriptor = MTLTextureDescriptor.texture2DDescriptor(pixelFormat: .rgba8Unorm, width: width, height: height, mipmapped: false)
+            descriptor.usage = .shaderRead
+            texture = device.makeTexture(descriptor: descriptor)
+        }
+        guard let texture else { return }
+        texture.replace(region: MTLRegionMake2D(0, 0, width, height), mipmapLevel: 0, withBytes: bytes, bytesPerRow: width * 4)
+        textures[image.id] = (image.generation, texture)
     }
 
     /// Puts in `lines` every line from the first the rectangles are over to the last.
@@ -388,7 +432,7 @@ public final class TerminalRenderer {
     public func draw(_ bands: [(texture: MTLTexture, top: Int)], clear: MTLClearColor = MTLClearColor(), presenting drawables: [MTLDrawable] = [],
                      wait: Bool = false) {
         guard let commands = shared.queue.makeCommandBuffer() else { return }
-        let shown = count - (cursorVisible ? 0 : blinking)
+        let shown = text - (cursorVisible ? 0 : blinking)
         for (texture, top) in bands {
             let pass = MTLRenderPassDescriptor()
             pass.colorAttachments[0].texture = texture
@@ -396,14 +440,32 @@ public final class TerminalRenderer {
             pass.colorAttachments[0].clearColor = clear
             pass.colorAttachments[0].storeAction = .store
             guard let encoder = commands.makeRenderCommandEncoder(descriptor: pass) else { return }
-            if shown > 0, let buffer = buffers[turn] {
+            if shown > 0 || !images.isEmpty, let buffer = buffers[turn] {
                 var viewport = [SIMD4(Float(texture.width), Float(texture.height), swell.x, swell.y), SIMD4(swell.z, Float(top), 0, 0)]
                 encoder.setRenderPipelineState(shared.pipeline)
                 encoder.setVertexBuffer(buffer, offset: 0, index: 0)
                 encoder.setVertexBytes(&viewport, length: MemoryLayout<SIMD4<Float>>.stride * 2, index: 1)
                 encoder.setFragmentTexture(atlas.texture, index: 0)
                 encoder.setFragmentTexture(atlas.colourTexture, index: 1)
-                encoder.drawPrimitives(type: .triangleStrip, vertexStart: 0, vertexCount: 4, instanceCount: shown)
+                encoder.setFragmentTexture(atlas.texture, index: 2) // a picture's place, never read for text
+                // From the bottom up, as the library orders it: images under the backgrounds, the backgrounds, images
+                // between them and the text, the text, images over it.
+                func rectangles(_ range: Range<Int>) {
+                    guard !range.isEmpty else { return }
+                    encoder.drawPrimitives(type: .triangleStrip, vertexStart: 0, vertexCount: 4, instanceCount: range.count, baseInstance: range.lowerBound)
+                }
+                func pictures(_ layer: VTImage.Layer) {
+                    for (index, image) in images.enumerated() where image.layer == layer {
+                        guard let picture = textures[image.id]?.texture else { continue }
+                        encoder.setFragmentTexture(picture, index: 2)
+                        rectangles(text + index ..< text + index + 1)
+                    }
+                }
+                pictures(.belowBackground)
+                rectangles(0 ..< min(backs, shown))
+                pictures(.belowText)
+                rectangles(min(backs, shown) ..< shown)
+                pictures(.aboveText)
             }
             encoder.endEncoding()
         }

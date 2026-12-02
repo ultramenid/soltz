@@ -2,12 +2,14 @@
 
 # Soltz
 
-A native macOS SSH client: terminals and file transfer, nothing else. Free, no account. macOS 27 or later, Apple
-silicon.
+A native macOS SSH client: terminals, file transfer, a code editor and web pages, on your hosts and on this Mac. Free,
+no account. macOS 27 or later, Apple silicon.
 
 ![Soltz in dark mode: the sidebar of hosts with one host's tabs under it, and three of its terminals side by side in a tab, two of them with an agent at work](docs/screenshot-dark.png)
 
 ![The same window in light mode](docs/screenshot-light.png)
+
+![The code editor on a project of this Mac: its files with git's colours, a Swift file, and the branch and lines changed along its bottom](docs/screenshot-editor.png)
 
 Soltz is a Swift rewrite of [Voltius](https://github.com/VoltiusApp/voltius): its Rust core is a trimmed, modified
 copy of that project's backend, and the app is a port of its frontend. Licensed under the GNU Affero General Public
@@ -46,35 +48,79 @@ A sidebar of hosts, the panes of the tab on screen, and under them one strip of 
   put it beside another, to swap the two, or onto the strip to make it a tab of its own. Its header also maximizes
   it, or floats it in a small card over the corner of the window. A new pane or tab opens in the folder of the one
   it was opened from.
-- **Files.** "+" asks whether the new tab is the host's terminal or its files. A files pane is the host; this Mac's
-  side is Finder: drop files in to upload them, download, or open a file to edit it and save it back.
+- **"+" asks what to open**, where you asked from: on this Mac a terminal, an editor or a web page; on a host its
+  terminal, an editor or its files. A files pane is the host; this Mac's side is Finder: drop files in to upload
+  them, download, or open a file to edit it and save it back, in an app of this Mac or (Edit With › Soltz Editor) in
+  an editor pane beside it.
+- **Drop files and folders from Finder** on the window. A folder opens in an editor, a file in an editor on its folder.
+  On the tab strip that is a new tab; near a pane's edge, a new pane on that side. In the middle of a pane they are
+  the pane's: a terminal types their paths, a files pane uploads them, an editor opens them. On the sidebar a folder
+  becomes a project.
+- **Find** in a terminal's history with ⌘F, as you type, newest first.
+
+### Projects
+
+Under each host, its tabs are grouped by the git repository they are in: an editor's folder, or where a terminal's
+shell or agent is. A project shows its branch and the lines changed since the last commit, as Zed counts them
+(`+2.2k −251`). Its menu opens a terminal or an editor there, its changes, or a page on a port a program in it listens
+on. Keep one in the sidebar with no tab open from its menu, add one with This Mac's Add Project…, or drop a folder on
+the sidebar; a folder outside git can be kept too.
+
+### The editor
+
+A folder's files beside the file open, as Zed's project panel and editor: each file's icon by its kind, its name in
+git's colour, files in tabs (one click only looks, typing or a second click keeps), two side by side. On a host it
+works over SFTP, with the host's git. Along its bottom:
+
+- the **branch**: click it to switch to another of the repository's branches;
+- the **lines changed**: click to see every changed file side by side, old and new, word by word. Click a new line's
+  number to comment on it, and Send to Agent types the comments into the agent's terminal.
+- **Find in the folder** (⇧⌘F), **open a file by name** (⌘P), Markdown **preview** (⇧⌘V) and **wrap** (⌥Z).
+
+Some 60 languages are coloured by tree-sitter, and a language inside another as itself: a page's script and style, Vue,
+Svelte and Astro, PHP, Blade, Twig, ERB and EJS, Liquid, a Markdown fence. What changes on disk while the file is
+open (an agent's edit) is read again; your unsaved edits are kept and ⌘S asks before writing over the disk's.
+
+### Web pages
+
+Safari's engine in a pane on this Mac, with an address field that also searches. A dev server a terminal starts shows
+as `:3000` in that pane's header: click it for the page beside the pane.
+
+### Keys
 
 | Keys | |
 | --- | --- |
 | ⌘T | New tab on the host shown |
-| ⇧⌘+ | New session: terminal or files |
+| ⇧⌘+ | New session: what "+" asks |
 | ⇧⌘O | New host |
 | ⌘D, ⇧⌘D | Split right, split down |
 | ⇧⌘ and an arrow | New pane on that side |
 | ⇧⌘Return | Maximize the pane, or restore it |
 | ⌃Tab, ⌃⇧Tab | Next tab, previous tab |
+| ⌘1 … ⌘9 | Show that tab |
 | ⌘W, ⇧⌘W | Close the pane, close the tab |
+| ⌘F | Find in the terminal |
+| ⌘P, ⇧⌘F | Editor: open a file by name, find in the folder |
+| ⌘S | Editor: save |
+| ⇧⌘U | Show the next agent that needs you |
 | ⌘B | Hide or show the sidebar |
 | ⌘, | Settings |
 
 ## Agents
 
 An agent running in a pane (Claude Code, Antigravity and others, on this Mac or on a host) shows as a mark on the
-pane, its tab and its sidebar row: at work, waiting, or asking for you.
+pane, its tab and its sidebar row: a badge in the accent colour while it works, an orange question while it asks for
+you, and quiet while it waits. On this Mac the mark is the agent's own logo.
 
 Soltz notifies you when one finishes or asks for you, unless you are already at that pane. Click the notification
-to go to it. The Dock icon counts the panes waiting for you until you come to them.
+to go to it. The Dock icon counts the panes waiting for you until you come to them, and the top of the sidebar lists
+them, the one asking first, with what each said (⇧⌘U goes to the first).
 
 ### Agents using your hosts
 
 An agent on your Mac (Claude Code, or anything that speaks the Model Context Protocol) can run commands on the hosts
 you have open. It is off until you turn on **Settings › Agents › Use Connected Hosts**. Then give the agent the
-command the button under it copies, as a stdio MCP server:
+command the Copy MCP Command button beside it copies, as a stdio MCP server:
 
 ```sh
 claude mcp add soltz -- nc -U "$HOME/Library/Application Support/Soltz/mcp.sock"
@@ -82,6 +128,14 @@ claude mcp add soltz -- nc -U "$HOME/Library/Application Support/Soltz/mcp.sock"
 
 It gets two tools: `list_hosts`, the hosts connected now, and `run_command`, a command on one of them over the
 connection Soltz already has, with its output and exit status. A host without a tab open is out of its reach.
+Turning the setting on also adds Soltz to the settings of the agents installed on this Mac (Claude Code, Codex,
+Gemini CLI, Antigravity, Cursor, OpenCode, Pi, Droid, Windsurf, VS Code and Copilot CLI); off takes it out again.
+
+### Programs opening panes
+
+terminal-browser and other programs that speak its terminal protocol can
+open a pane beside their own while **Settings › Let Programs Open Panes** is on (off by default), and only among
+this Mac's terminals.
 
 ## Install
 
@@ -95,11 +149,12 @@ once to let the new build use Soltz's vault key (choose Always Allow), for the s
 
 ## Build
 
-Needs Rust (through rustup, which reads `core/rust-toolchain.toml`) and Apple's Command Line Tools. Full Xcode is
-optional; with it the app gets its layered icon.
+Needs Rust (through rustup, which reads `core/rust-toolchain.toml`), Zig (`brew install zig`, the version
+`scripts/build-vt.sh` names, for the terminal's library) and Apple's Command Line Tools. Full Xcode is optional; with
+it the app gets its layered icon.
 
 ```sh
-sh scripts/bundle-app.sh        # builds the core if needed, then build/Soltz.app
+sh scripts/bundle-app.sh        # builds the core, the terminal's library and the editor's grammars if needed, then build/Soltz.app
 open build/Soltz.app
 ```
 
@@ -143,6 +198,12 @@ How Soltz treats what you give it:
   folder that only your user can open: no network port, so nothing on a web page or another machine can reach it.
   It cannot connect to a host, answer a host-key question or read a saved login. While it is on, any program
   running as you can use it the same way.
+- **The editor** writes back only files it read whole as text. A repository's own git settings run nothing: no hook,
+  no file system monitor, no external diff, and a repository whose own settings name a filter program is not asked at
+  all. On a host, every word typed to its shell for git is quoted.
+- **Web pages** load web addresses only; a script or a frame on a page cannot open an app.
+- **Programs opening panes.** Off unless you turn it on; a socket only your user can open, reaching this Mac's terminal
+  panes only, never a host's.
 - **Updates.** The app only checks whether a newer release exists and links to its page on GitHub. It downloads and
   installs nothing.
 
@@ -154,6 +215,9 @@ How Soltz treats what you give it:
   `scripts/build-vt.sh` fetches the one commit it names, refuses any other or a changed checkout, and builds it with
   Zig, which fetches what Ghostty depends on by the hashes Ghostty lists. So what you get is that commit's code;
   it is not audited here. The font a terminal has when none is chosen, JetBrains Mono, comes from the same source.
+- The **editor** is [CodeEditSourceEditor](https://github.com/CodeEditApp/CodeEditSourceEditor) and
+  CodeEditTextView, carried in `Packages/` with the changes `NOTICE.md` lists, and its colours are tree-sitter
+  grammars, each fetched by `scripts/fetch-grammars.sh` at one commit and checked against its checksum.
 - The **SSH implementation** is [russh](https://github.com/Eugeny/russh), with the versions in
   `core/crates/soltz-core/Cargo.lock` (builds use exactly those: `--locked`).
 - Builds are **not signed with an Apple Developer ID** and not notarized.

@@ -12,7 +12,7 @@ import SoltzWorkspace
 #if SOLTZ_HARNESS
 
 /// `--smoke`: drives the real window and Rust core, prints one `[PASS]`/`[FAIL]` line per check
-/// and exits 0 (all passed) or 1, within 20 seconds.
+/// and exits 0 (all passed) or 1, within 30 seconds.
 @MainActor
 enum Smoke {
     static let requested = CommandLine.arguments.contains("--smoke")
@@ -21,8 +21,8 @@ enum Smoke {
 
     nonisolated static func startWatchdog() {
         Thread.detachNewThread {
-            Thread.sleep(forTimeInterval: 20) // the window checks animate a resize three times; a run takes 13 s
-            print("[FAIL] watchdog: smoke run did not finish within 20 s")
+            Thread.sleep(forTimeInterval: 30) // the window checks animate a resize three times, and drops are real drags; a run takes 23 s
+            print("[FAIL] watchdog: smoke run did not finish within 30 s")
             exit(1)
         }
     }
@@ -80,6 +80,12 @@ enum Smoke {
         let all = ["Fix it: Finished, and waiting for you.", "Fix it: Asks for you.", "Fix it: Needs you"]
         check("an agent in a pane without the keys that stops, rings or sends a notification is what the user is notified of",
               stopped ? await wait { told == all } : false, "\(told)")
+        // The sidebar lists it under Needs You with what it said last, and the key for the next agent shows its pane.
+        let needing = workspace.needing.map(\.id) == [first.id] && workspace.told[first.id]?.said == "Needs you"
+        workspace.showNeeding()
+        check("a pane the user was told of is under Needs You, with what its agent said, until it is come to",
+              needing && workspace.needing.isEmpty && workspace.told.isEmpty && workspace.activeSession === first)
+        if let second { workspace.reveal(second.id) }
         workspace.notify = nil
         first.titled("me@this-mac: ~/Documents/cms-lakuna")
         let folder = workspace.label(of: first) == "cms-lakuna"
@@ -138,6 +144,61 @@ enum Smoke {
         let unseen = workspace.activeSession
         workspace.newLocalTerminal()
         check("a pane not yet seen has its terminal's size", await wait { unseen?.grid != nil })
+        workspace.closeAll()
+
+        // A web pane's page goes with its pane: a video closed with it played on, unseen. A page that runs a script
+        // stands in for one playing (a capture touches no network: 127.0.0.1 only, and nothing is fetched).
+        var page = workspace.newWebPane().web
+        weak var held = page
+        let view = page?.view
+        view?.loadHTMLString("<script>setInterval(() => document.title = String(Date.now()), 50)</script>",
+                             baseURL: URL(string: "http://127.0.0.1:9/"))
+        let running = await wait { page?.title.isEmpty == false }
+        workspace.closePane()
+        page = nil
+        check("a web pane's page stops when its pane closes: its sound and scripts with it",
+              running && workspace.sessions.isEmpty ? await wait { view?.url?.absoluteString == "about:blank" } : false,
+              "running \(running), page let go of \(held == nil)")
+        // A code editor on this Mac saves a file in place: a script keeps its mode, a link to it stays a link, and
+        // the edit is in the file. Unsaved, it is marked; saved, it is not. A launch reopens it on its folder.
+        let code = dataDir.appending(path: "editor")
+        try? FileManager.default.createDirectory(at: code, withIntermediateDirectories: true)
+        let script = code.appending(path: "deploy.sh")
+        try? "#!/bin/sh\necho deploy\n".write(to: script, atomically: true, encoding: .utf8)
+        try? FileManager.default.setAttributes([.posixPermissions: 0o755], ofItemAtPath: script.path(percentEncoded: false))
+        try? FileManager.default.createSymbolicLink(atPath: code.appending(path: "run").path(percentEncoded: false), withDestinationPath: "deploy.sh")
+        workspace.newEditorPane(from: nil, in: code.path(percentEncoded: false))
+        let editor = workspace.activeSession?.editor
+        var wrote = false, marked = false
+        if let editor, await wait(until: { editor.rows.contains { $0.entry.name == "run" } }),
+           let link = editor.rows.first(where: { $0.entry.name == "run" })?.entry {
+            editor.open(link)
+            if await wait(until: { editor.current != nil }), let path = editor.current, let file = editor.open[path] {
+                file.text.replaceCharacters(in: NSRange(location: file.text.length, length: 0), with: "echo done\n")
+                file.dirty = true
+                marked = editor.unsaved == [path]
+                editor.save()
+                wrote = await wait { !file.dirty && (try? String(contentsOf: script, encoding: .utf8))?.hasSuffix("echo done\n") == true }
+            }
+        }
+        let mode = (try? FileManager.default.attributesOfItem(atPath: script.path(percentEncoded: false))[.posixPermissions] as? Int) ?? 0
+        let linked = (try? FileManager.default.destinationOfSymbolicLink(atPath: code.appending(path: "run").path(percentEncoded: false))) == "deploy.sh"
+        check("a code editor saves a file in place: its mode kept, a link to it still a link, unsaved edits marked until then",
+              wrote && marked && mode == 0o755 && linked, "saved \(wrote), marked \(marked), mode \(String(mode, radix: 8)), link \(linked)")
+        let withEditor = workspace.saved
+        workspace.closeAll()
+        workspace.reopen(withEditor)
+        check("a launch reopens a code editor on its folder",
+              await wait { workspace.sessions.values.contains { $0.editor?.root.hasSuffix("/editor") == true && $0.editor?.listed.isEmpty == false } })
+        workspace.closeAll()
+        await projects(workspace, dataDir, check)
+
+        workspace.newWebPane(url: URL(string: "http://127.0.0.1:9/a"))
+        let withPage = workspace.saved
+        workspace.closeAll()
+        workspace.reopen(withPage)
+        check("a launch reopens a web pane at its address",
+              withPage.panes.values.contains { $0.web == "http://127.0.0.1:9/a" } && workspace.sessions.values.contains { $0.web != nil })
         workspace.closeAll()
 
         await storage(workspace, check)
@@ -404,6 +465,63 @@ enum Smoke {
                   && workspace.shown == Workspace.thisMac && workspace.activeSession !== local,
               "taken \(taken), a click reaches the terminal \(clicks), tabs \(workspace.tabs.count), panes \(workspace.layout.root?.leaves.count ?? 0) (the pointer has to be under the top quarter of the screen)")
         if let pane = workspace.activeSession, pane !== local { workspace.close(pane.id) }
+
+        // Files from Finder, as the system drops them: a folder at a terminal pane's edge is an editor on it beside the
+        // pane; a file in its middle is the terminal's own (its path pasted); a file on the strip is an editor's tab.
+        let finder = FileManager.default.temporaryDirectory.appending(path: "soltz-smoke-drop-\(UUID().uuidString)")
+        let droppedFile = finder.appending(path: "dropped.txt")
+        try? FileManager.default.createDirectory(at: finder, withIntermediateDirectories: true)
+        try? Data("dropped\n".utf8).write(to: droppedFile)
+        defer { try? FileManager.default.removeItem(at: finder) }
+        try? await Task.sleep(for: .milliseconds(300))
+        var atEdge = false, inMiddle = false
+        if let main, let term = main.contentView.map(terminals)?.first {
+            atEdge = await SystemDrop.send(files: [finder], at: term.convert(CGPoint(x: term.bounds.maxX - 4, y: term.bounds.midY), to: nil), in: main)
+        }
+        let beside = await wait(2) { workspace.layout.root?.leaves.count == 2 && workspace.activeSession?.editor != nil }
+        let besideRoot = workspace.activeSession?.editor.map { ($0.root as NSString).lastPathComponent }
+        check("a folder from Finder dropped at a terminal pane's edge opens an editor on it beside the pane",
+              atEdge && beside && besideRoot == finder.lastPathComponent && workspace.layout.root?.sessionIds.first == local.id,
+              "taken \(atEdge), panes \(workspace.layout.root?.leaves.count ?? 0), editor on \(besideRoot ?? "none")")
+        if let pane = workspace.activeSession, pane !== local { workspace.close(pane.id) }
+        try? await Task.sleep(for: .milliseconds(300))
+        if let main, let term = main.contentView.map(terminals)?.first {
+            inMiddle = await SystemDrop.send(files: [droppedFile], at: term.convert(CGPoint(x: term.bounds.midX, y: term.bounds.midY), to: nil), in: main)
+        }
+        let pasted = await wait(2) { local.terminal.readScreenText()?.contains("dropped.txt") == true }
+        check("a file from Finder dropped in a terminal's middle is handed on to the terminal, which types its path, and opens no pane",
+              inMiddle && pasted && workspace.layout.root?.leaves.count == 1, "taken \(inMiddle), typed \(pasted)")
+        local.send(Data([0x15])) // the line typed is cleared again
+        let stripTabs = workspace.tabs.count
+        var onStrip = false
+        if let main, let height = main.contentView?.bounds.height, workspace.plusFrame != .zero {
+            // On the strip's "+": what takes files lies over the whole bar (`FileDrop`), its buttons under it.
+            onStrip = await SystemDrop.send(files: [droppedFile], at: NSPoint(x: workspace.plusFrame.midX, y: height - workspace.plusFrame.midY), in: main)
+        }
+        let fileTab = workspace.activeSession
+        let shownFile = await wait(2) { fileTab?.editor?.tabs.contains { $0.hasSuffix("/dropped.txt") } == true }
+        check("a file from Finder dropped on the strip is a new tab: an editor on its folder with the file open",
+              onStrip && shownFile && workspace.tabs.count == stripTabs + 1, "tabs \(workspace.tabs.count)")
+        if let fileTab, fileTab !== local { workspace.close(fileTab.id) }
+        // A folder in no repository dropped on the sidebar is kept as a project all the same, with no git.
+        let plain = finder.appending(path: "plain")
+        try? FileManager.default.createDirectory(at: plain, withIntermediateDirectories: true)
+        let plainAsked = workspace.addProjects([plain])
+        let plainKept = await wait(2) {
+            plainAsked && workspace.pinned.contains { $0.hasSuffix("/plain") }
+                && workspace.projects.values.contains { $0.root.hasSuffix("/plain") && !$0.isRepository && $0.branch == nil }
+        }
+        check("a folder in no git repository dropped on the sidebar is kept as a project, with no branch", plainKept, "kept \(workspace.pinned)")
+        workspace.pinned.removeAll { $0.hasSuffix("/plain") }
+        // A folder in a repository dropped on the sidebar is a project of This Mac, kept there.
+        _ = await GitRunner.local.run(["init", "-q"], finder.path(percentEncoded: false))
+        let asked = workspace.addProjects([droppedFile])
+        let kept = await wait(2) { asked && workspace.pinned.contains { $0.hasSuffix("/" + finder.lastPathComponent) } }
+        check("a folder from Finder dropped on the sidebar is kept as This Mac's project, a file as its folder's", kept, "kept \(workspace.pinned)")
+        workspace.pinned.removeAll { $0.hasSuffix("/" + finder.lastPathComponent) }
+        workspace.show(Workspace.thisMac)
+        try? await Task.sleep(for: .milliseconds(300))
+
         check("the same row dropped on the tabs opens a new tab",
               workspace.dropped(Dragged(kind: .session, id: local.id), before: nil) && workspace.tabs.count == 3 && workspace.layout.root?.leaves.count == 1, "")
         let strip = workspace.tabs.map(\.id)
@@ -695,6 +813,167 @@ enum Smoke {
               !dismissed, "button “\(button.title)”")
     }
 
+    /// An editor's tabs, keys and what is written under it; then a shell's project, its review, the comments typed
+    /// back to it, and a page on the port it listens on. In a repository made in the run's own folder.
+    private static func projects(_ workspace: Workspace, _ dataDir: URL, _ check: (String, Bool, String) -> Void) async {
+        let folder = dataDir.appending(path: "project"), git = GitRunner.local
+        try? FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
+        let path = folder.path(percentEncoded: false)
+        for name in ["a.txt", "b.txt"] { try? "first\n".write(to: folder.appending(path: name), atomically: true, encoding: .utf8) }
+        guard await git.run(["init", "-q", "-b", "work"], path) != nil, await git.run(["add", "."], path) != nil,
+              await git.run(["-c", "user.name=Soltz", "-c", "user.email=smoke@soltz.invalid", "commit", "-qm", "First"], path) != nil
+        else { return check("a repository made for the projects' checks", false, "no git") }
+
+        workspace.newEditorPane(from: nil, in: path)
+        guard let page = workspace.activeSession?.editor, await wait(until: { page.changes != nil && !page.listed.isEmpty }) else {
+            return check("an editor on the repository", false, "")
+        }
+        let a = page.root + "/a.txt", b = page.root + "/b.txt"
+        page.open(a, keep: true)
+        _ = await wait { page.current == a }
+        page.open(b, keep: true)
+        _ = await wait { page.current == b }
+        func key(_ characters: String, _ code: UInt16, _ flags: NSEvent.ModifierFlags) -> Bool {
+            NSEvent.keyEvent(with: .keyDown, location: .zero, modifierFlags: flags, timestamp: 0, windowNumber: 0, context: nil,
+                             characters: characters, charactersIgnoringModifiers: characters, isARepeat: false, keyCode: code).map(page.takes) ?? false
+        }
+        let stepped = key(String(NSEvent.SpecialKey.leftArrow.unicodeScalar), 123, [.command, .option, .numericPad, .function]) && page.current == a
+        let wrapped = page.wrapsNow && key("z", 6, .option) && !page.wrapsNow && key("z", 6, .option) && page.wrapsNow
+        let beside = key("\\", 42, .command) && page.columns == [a, b] && page.current == b
+        let alone = key("|", 42, [.command, .shift]) && page.columns == [b]
+        page.move(b, to: a)
+        let moved = page.tabs == [b, a]
+        check("an editor's keys: ⌥⌘← to the tab before, ⌥Z wraps or not, ⌘\\ puts the file used before beside this one, ⇧⌘\\ shows it alone; a tab moved takes another's place",
+              stepped && wrapped && beside && alone && moved, "stepped \(stepped), wrapped \(wrapped), beside \(beside), alone \(alone), moved \(moved)")
+
+        // The search: a file by its name, a line by its text; the line found is where the cursor goes.
+        try? "one\ntwo\nneedle here\n".write(to: folder.appending(path: "c.txt"), atomically: true, encoding: .utf8)
+        page.beginSearch()
+        _ = await wait(1) { false } // the names are read
+        page.look(for: "c.t")
+        let named = page.search?.files == ["c.txt"]
+        page.endSearch()
+        page.beginFind()
+        page.find("NEEDLE")
+        let lined = await wait { page.finding.files.map(\.path) == ["c.txt"] && page.finding.files.first?.rows.map(\.hit) == [false, false, true] }
+        page.finding.matchesCase = true
+        page.find()
+        let cased = await wait { page.finding.files.isEmpty && !page.finding.looking }
+        page.finding.matchesCase = false
+        page.find()
+        _ = await wait { page.finding.hits.count == 1 }
+        page.openFound()
+        let c = page.root + "/c.txt"
+        let landed = await wait { !page.showsFind && page.current == c && page.open[c]?.controller?.cursorPositions.first?.start.line == 3 }
+        check("the editor opens a file by its name, finds a line by its text with the lines round it, in any case unless asked, and opens the file at that line",
+              lined && named && cased && landed, "lined \(lined), named \(named), cased \(cased), landed \(landed)")
+        page.close(c)
+        try? FileManager.default.removeItem(at: folder.appending(path: "c.txt"))
+
+        // A new text has no file until ⌘S names it: a new file of the folder, never over one that is there.
+        page.newFile()
+        let blank = page.current.flatMap { page.open[$0] }
+        blank?.text.replaceCharacters(in: NSRange(location: 0, length: 0), with: "new\n")
+        page.save()
+        let unnamed = blank?.untitled == true && page.naming != nil
+        await page.saveNew(as: "a.txt")
+        let refused = page.current == blank?.path && page.problem != nil
+        await page.saveNew(as: "../out.txt")
+        let inside = page.current == blank?.path
+        await page.saveNew(as: "d.txt")
+        let d = page.root + "/d.txt"
+        let made = await wait { page.current == d && page.open[d]?.dirty == false && (try? String(contentsOfFile: d, encoding: .utf8)) == "new\n" }
+        let own = workspace.activeSession.map { workspace.newChoices(from: $0, .right).map(\.title) } == ["Terminal", "New File", "Open File…", "Web"]
+        check("a new file in the editor is a text with no file until ⌘S names it, in the folder and over nothing; an editor's new is a file, not another editor",
+              unnamed && refused && inside && made && own && (try? String(contentsOfFile: a, encoding: .utf8)) == "first\n" && page.tabs == [b, d, a], // after the tab shown
+              "unnamed \(unnamed), refused \(refused), inside \(inside), made \(made), own \(own), tabs \(page.tabs.map { ($0 as NSString).lastPathComponent })")
+        page.close(d)
+        try? FileManager.default.removeItem(atPath: d)
+
+        // Written under the editor, as an agent writes: a file with no edit of the user's takes the new text, one
+        // with edits keeps them.
+        try? "theirs\n".write(to: URL(filePath: a), atomically: true, encoding: .utf8)
+        if let mine = page.open[b] {
+            mine.text.replaceCharacters(in: NSRange(location: 0, length: mine.text.length), with: "mine\n")
+            mine.dirty = true
+        }
+        try? "theirs too\n".write(to: URL(filePath: b), atomically: true, encoding: .utf8)
+        await page.refresh()
+        let taken = page.open[a]?.text.string == "theirs\n" && page.open[a]?.dirty == false
+        let kept = page.open[b]?.text.string == "mine\n" && page.open[b]?.dirty == true && page.open[b]?.disk == "first\n"
+        check("a file changed on disk is read again in the editor; one with unsaved edits keeps them, and knows the disk has other text",
+              taken && kept && page.changes?.count == 2, "taken \(taken), kept \(kept), changes \(page.changes?.count ?? -1)")
+        page.open[b]?.dirty = false // nothing to ask about as it closes
+
+        let saved = workspace.saved
+        workspace.closeAll()
+        workspace.reopen(saved)
+        check("a launch reopens an editor's files in their tabs, the one shown shown",
+              await wait { workspace.sessions.values.contains { $0.editor?.tabs == [b, a] && $0.editor?.current == b } }, "")
+        workspace.closeAll()
+
+        // A shell in the repository: its project, with the branch and what changed, under This Mac.
+        let shell = workspace.newLocalTerminal(in: path)
+        guard await wait(until: { shell.isAttached && shell.terminal.readScreenText() != nil }) else { return check("a shell in the repository", false, "") }
+        workspace.refreshProject(of: shell, cooldown: .zero)
+        let found = await wait { workspace.project(of: shell).map { $0.branch == "work" && $0.changed == 2 } == true }
+        let project = workspace.project(of: shell)
+        let listed = workspace.projects(of: Workspace.thisMac).map(\.name) == ["project"]
+        project.map { workspace.pin($0, true) }
+        check("a shell in a git repository is in that project, with its branch and how many files changed",
+              found && listed, "found \(found), listed \(listed), branch \(project?.branch ?? "none"), changed \(project?.changed ?? -1)")
+
+        // The sidebar's search finds a host by what it holds too: a project's name, a session's.
+        shell.name = "deploy logs"
+        let searched = ["project", "deploy", "nowhere"].map { workspace.homeGroups(matching: $0).flatMap(\.rows).map(\.id) }
+        shell.name = nil
+        check("the sidebar's search finds a host by a project or a session under it", searched == [[Workspace.thisMac], [Workspace.thisMac], []], "\(searched)")
+
+        // What a new pane is to be is asked, the same from the strip, a pane and the sidebar: here a terminal, in a
+        // pane at the shell's right.
+        let choices = workspace.newChoices(from: shell, .right)
+        choices.first?.run()
+        let started = workspace.activeSession
+        let asked = choices.map(\.title) == ["Terminal", "Editor", "Web"] && started !== shell && workspace.layout.root?.leaves.count == 2
+        let inProject = workspace.newChoices(in: project).map(\.title) == ["Terminal", "Editor", "Web"]
+        check("a new pane asks what it is to be: a terminal, an editor or a page; the terminal opens in a pane beside the one asked from",
+              asked && inProject, "asked \(choices.map(\.title))")
+        started.map { workspace.close($0.id) }
+
+        // Its changes beside it, and a comment on a line typed back into it.
+        workspace.review(shell)
+        let review = workspace.activeSession, changes = review?.editor
+        let reviewing = review !== shell && changes?.reviewed == shell.id && changes?.showsChanges == true
+            && workspace.layout.root?.leaves.count == 2
+        _ = await wait { changes?.changes?.count == 2 }
+        changes?.comment(on: a, line: 0)
+        if changes?.comments.isEmpty == false { changes?.comments[0].text = "Say why" }
+        changes?.sendComments()
+        let typed = await wait { shell.screenLines.contains { $0.contains("a.txt:1: Say why") } }
+        check("Review opens the project's changes beside the pane, and a comment on a line is typed into that pane's terminal, not run",
+              reviewing && typed && changes?.comments.isEmpty == true, "reviewing \(reviewing), typed \(typed)")
+        workspace.route(Data([3]), from: shell.id) // ⌃C: the line is let go
+
+        // A program in the shell listens on a port of this Mac: the pane knows, and a page opens on it.
+        let port = Int.random(in: 42000..<48000)
+        workspace.route(Data("nc -l 127.0.0.1 \(port)\n".utf8), from: shell.id)
+        var heard = false
+        for _ in 0..<20 where !heard {
+            workspace.refreshProject(of: shell, cooldown: .zero)
+            heard = await wait(1) { shell.ports == [port] }
+        }
+        workspace.preview(port, beside: shell)
+        let page2 = workspace.activeSession?.web?.url?.absoluteString
+        check("a port a pane's program listens on is the pane's, and its preview is a page on it beside the pane",
+              heard && page2?.hasPrefix("http://localhost:\(port)") == true && project.map(workspace.ports(of:)) == [port], "ports \(shell.ports), page \(page2 ?? "none")")
+        workspace.closeAll()
+        // Kept by hand, the project is listed with no tab in it; let go, it is gone.
+        let pinned = workspace.projects(of: Workspace.thisMac).map(\.name) == ["project"]
+        project.map { workspace.pin($0, false) }
+        check("a project kept in the sidebar stays with no tab in it, and goes when it is let go",
+              pinned && workspace.projects(of: Workspace.thisMac).isEmpty, "pinned \(pinned)")
+    }
+
     /// ⇧⌘ with an arrow and ⇧⌘+, each key handed to the menu bar as the app's key monitor hands it.
     private static func keys(_ workspace: Workspace, _ check: (String, Bool, String) -> Void) async {
         guard let window = NSApp.windows.first(where: { $0.identifier?.rawValue == "main" }), let content = window.contentView else {
@@ -757,8 +1036,8 @@ enum Smoke {
         let tabs = workspace.layout.splitTabs.count
         let menu = workspace.newTabMenu()
         menu.performActionForItem(at: 0)
-        check("⇧⌘+ asks Terminal or Files as “+” does (This Mac has no Files), ⌘= does not; Terminal opens a tab",
-              plus && !plain && asked == [["Terminal", "Files"]] && menu.items.map(\.isEnabled) == [true, false]
+        check("⇧⌘+ asks what “+” asks, on This Mac a terminal, an editor or a page; ⌘= does not; Terminal opens a tab",
+              plus && !plain && asked == [["Terminal", "", "Editor", "Web"]] && menu.items.allSatisfy { $0.isEnabled || $0.isSeparatorItem }
                   && workspace.layout.splitTabs.count == tabs + 1,
               "asked \(asked), ⌘= taken: \(plain), “+” at \(workspace.plusFrame)")
         workspace.closeAll()
@@ -813,9 +1092,23 @@ private final class SystemDrop: NSObject, NSDraggingSource, @preconcurrency NSFi
     func filePromiseProvider(_: NSFilePromiseProvider, fileNameForType _: String) -> String { "dragged" }
     func filePromiseProvider(_: NSFilePromiseProvider, writePromiseTo _: URL, completionHandler: @escaping ((any Error)?) -> Void) { completionHandler(nil) }
 
-    /// True when a view took the drop. Tried again when the pointer was moved off meanwhile.
     static func send(_ drag: Dragged, at point: NSPoint, in window: NSWindow) async -> Bool {
-        guard let view = window.contentView, let data = try? JSONEncoder().encode(drag) else { return false }
+        guard let data = try? JSONEncoder().encode(drag) else { return false }
+        return await send(at: point, in: window) { source in
+            let item = Promise(fileType: Dragged.pasteboardType.rawValue, delegate: source)
+            item.data = data
+            return [item]
+        }
+    }
+
+    /// Files dropped as Finder drops them: their URLs.
+    static func send(files: [URL], at point: NSPoint, in window: NSWindow) async -> Bool {
+        await send(at: point, in: window) { _ in files.map { $0 as NSURL } }
+    }
+
+    /// True when a view took the drop. Tried again when the pointer was moved off meanwhile.
+    private static func send(at point: NSPoint, in window: NSWindow, items: (SystemDrop) -> [any NSPasteboardWriting]) async -> Bool {
+        guard let view = window.contentView else { return false }
         func mouse(_ type: NSEvent.EventType) -> NSEvent? {
             NSEvent.mouseEvent(with: type, location: point, modifierFlags: [], timestamp: ProcessInfo.processInfo.systemUptime,
                                windowNumber: window.windowNumber, context: nil, eventNumber: 0, clickCount: 1, pressure: type == .leftMouseUp ? 0 : 1)
@@ -828,12 +1121,14 @@ private final class SystemDrop: NSObject, NSDraggingSource, @preconcurrency NSFi
             window.setFrameOrigin(NSPoint(x: pointer.x - point.x, y: pointer.y - point.y))
             window.orderFrontRegardless()
             try? await Task.sleep(for: .milliseconds(300))
-            let source = SystemDrop(), item = Promise(fileType: Dragged.pasteboardType.rawValue, delegate: source)
-            item.data = data
-            let dragged = NSDraggingItem(pasteboardWriter: item)
-            dragged.setDraggingFrame(NSRect(x: point.x - 8, y: point.y - 8, width: 16, height: 16), contents: NSImage(size: NSSize(width: 16, height: 16)))
+            let source = SystemDrop()
+            let dragged = items(source).map { item in
+                let dragged = NSDraggingItem(pasteboardWriter: item)
+                dragged.setDraggingFrame(NSRect(x: point.x - 8, y: point.y - 8, width: 16, height: 16), contents: NSImage(size: NSSize(width: 16, height: 16)))
+                return dragged
+            }
             guard let down = mouse(.leftMouseDragged), let up = mouse(.leftMouseUp) else { return false }
-            view.beginDraggingSession(with: [dragged], event: down, source: source)
+            view.beginDraggingSession(with: dragged, event: down, source: source)
             try? await Task.sleep(for: .milliseconds(300))
             NSApp.postEvent(up, atStart: false)
             for _ in 0..<40 where source.ended == nil { try? await Task.sleep(for: .milliseconds(50)) }

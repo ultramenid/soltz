@@ -167,3 +167,24 @@ private func drawn(_ frame: VTFrame, dirtyOnly: Bool = false) -> [Int: (text: St
     #expect(terminal.cell(at: VTPoint(x: -8, y: 5000)) == (0, 3))
     #expect(terminal.cell(at: VTPoint(x: 1e12, y: -1)) == (19, 0))
 }
+
+@Test func findGoesUpThroughTheHistoryAndSelectsEachMatch() throws {
+    // Thirty lines on a screen of four: most of them, and two of the three matches, are in the scrollback.
+    let lines = (1 ... 30).map { $0 == 3 || $0 == 17 || $0 == 29 ? "line \($0) Needle" : "line \($0)" }
+    let terminal = try terminal(columns: 20, rows: 4, lines.joined(separator: "\r\n"))
+    let search = try #require(VTSearch(terminal))
+
+    search.look(for: "needle") // ASCII letters in either case
+    #expect(search.place.total == 3 && search.place.current == nil)
+    #expect(search.select(older: true) && search.place.current == 1 && terminal.selectedText() == "Needle")
+    search.select(older: true)
+    #expect(search.place.current == 2 && !terminal.isAtBottom) // brought into view, up in the scrollback
+    search.select(older: true)
+    search.select(older: true) // round from the oldest to the newest
+    #expect(search.place.current == 1)
+    search.select(older: false)
+    #expect(search.place.current == 3)
+
+    search.look(for: "nowhere")
+    #expect(!search.select(older: true) && search.place.total == 0 && !terminal.hasSelection)
+}

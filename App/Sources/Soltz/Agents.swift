@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 import Foundation
-import Network
+import os
 import SoltzCore
 import SoltzModel
 
@@ -44,40 +44,11 @@ extension Workspace {
 
     // MARK: - The socket
 
-    /// Dedicated utility queue for the MCP Unix socket and client connections so I/O stays off the main thread.
-    nonisolated static let agentQueue = DispatchQueue(label: "app.soltz.agents", qos: .utility)
-
     /// Settings' switch, and at launch what it was left at.
     func serveAgents(_ on: Bool) {
-        guard on != (agentListener != nil), let path = agentSocket?.path(percentEncoded: false) else { return }
-        agentListener?.cancel()
-        agentListener = nil
-        for connection in agentConnections.values { connection.cancel() }
-        agentConnections.removeAll()
-        unlink(path) // the last run's, or the one just closed
-        guard on else { return }
-        let parameters = NWParameters.tcp
-        parameters.requiredLocalEndpoint = .unix(path: path)
-        do {
-            let listener = try NWListener(using: parameters)
-            listener.stateUpdateHandler = { [weak self] state in
-                switch state {
-                case .ready: chmod(path, 0o600) // this user's programs only
-                case .failed(let error):
-                    let message = error.localizedDescription
-                    Task { @MainActor [weak self] in
-                        self?.failure = Failure(title: "Couldn’t Let Agents In", message: message)
-                    }
-                default: break
-                }
-            }
-            listener.newConnectionHandler = { [weak self] connection in
-                Task { @MainActor [weak self] in self?.serve(connection) }
-            }
-            listener.start(queue: Self.agentQueue)
-            agentListener = listener
-        } catch {
-            failure = Failure(title: "Couldn’t Let Agents In", message: error.localizedDescription)
+        guard let path = agentSocket?.path(percentEncoded: false) else { return }
+        agentServer.serve(on, at: path, failed: { [weak self] in self?.failure = Failure(title: "Couldn’t Let Agents In", message: $0) }) {
+            [weak self] line in await self?.agentReply(to: line)
         }
     }
 
@@ -92,49 +63,6 @@ extension Workspace {
             let set = on || changed ? AgentSetup.apply(on, socket: socket, home: home, claude: claude)
                 : AgentSetup.configured(home: home, claude: claude)
             await MainActor.run { self?.agentsSetUp = set }
-        }
-    }
-
-    /// One agent's connection: each line answered when its work is done, a slow command holding up no other, and
-    /// closed once the agent has hung up and the last answer is sent.
-    private func serve(_ connection: NWConnection) {
-        let token = ObjectIdentifier(connection)
-        agentConnections[token] = connection
-        let (lines, feed) = AsyncStream.makeStream(of: Data.self)
-        connection.start(queue: Self.agentQueue)
-        Self.read(connection, after: Data(), into: feed)
-        Task.detached(priority: .utility) { [weak self] in
-            await withTaskGroup(of: Void.self) { answers in
-                for await line in lines {
-                    answers.addTask {
-                        guard var reply = await self?.agentReply(to: line) else { return }
-                        reply.append(0x0A)
-                        await withCheckedContinuation { sent in
-                            connection.send(content: reply, completion: .contentProcessed { _ in sent.resume() })
-                        }
-                    }
-                }
-            }
-            connection.cancel()
-            await MainActor.run { [weak self] in _ = self?.agentConnections.removeValue(forKey: token) }
-        }
-    }
-
-    private nonisolated static func read(_ connection: NWConnection, after buffered: Data, into feed: AsyncStream<Data>.Continuation) {
-        connection.receive(minimumIncompleteLength: 1, maximumLength: 1 << 16) { data, _, ended, error in
-            var buffer = buffered
-            if let data, !data.isEmpty { buffer.append(data) }
-            var start = buffer.startIndex
-            while let end = buffer[start...].firstIndex(of: 0x0A) {
-                feed.yield(Data(buffer[start..<end]))
-                start = buffer.index(after: end)
-            }
-            if start > buffer.startIndex {
-                buffer = start < buffer.endIndex ? Data(buffer[start...]) : Data()
-            }
-            // A megabyte without a line's end is no request.
-            guard !ended, error == nil, buffer.count < 1 << 20 else { return feed.finish() }
-            read(connection, after: buffer, into: feed)
         }
     }
 
@@ -290,5 +218,132 @@ extension Workspace {
         default:
             return ("No tool is called \(tool).", true)
         }
+    }
+}
+
+/// A Unix socket in the data folder answering each line of JSON a program on this Mac writes with one line: the
+/// agents' server (`serveAgents`) and terminal-browser's (`servePanes`). Mode 600 before it listens, and a peer of
+/// another user is hung up on (`getpeereid`); never a TCP port: a web page reaches those. Plain sockets, not
+/// Network's: it tells nothing of who is at the other end.
+@MainActor final class LineServer {
+    /// Off the main thread: the socket and its connections.
+    nonisolated static let queue = DispatchQueue(label: "app.soltz.agents", qos: .utility)
+    private var listening: DispatchSourceRead?
+    /// The connections open, to hang up on when it stops.
+    private let clients = OSAllocatedUnfairLock(initialState: Set<Int32>())
+
+    var isOn: Bool { listening != nil }
+
+    /// Starts or stops serving at `path`; stopped, the socket file is gone. `tooLong` is the answer to a line of a
+    /// megabyte or more, which is no request; none hangs up without one. `once`: hung up on after the first answer.
+    func serve(_ on: Bool, at path: String, tooLong: Data? = nil, once: Bool = false, failed: @MainActor (String) -> Void,
+               reply: @escaping @Sendable (Data) async -> Data?) {
+        guard on != isOn else { return }
+        stop()
+        unlink(path) // the last run's, or the one just closed
+        guard on else { return }
+        var address = sockaddr_un()
+        address.sun_family = sa_family_t(AF_UNIX)
+        guard path.utf8.count < MemoryLayout.size(ofValue: address.sun_path) else { return failed("The path \(path) is too long for a socket.") }
+        withUnsafeMutableBytes(of: &address.sun_path) { $0.copyBytes(from: path.utf8) }
+        let fd = socket(AF_UNIX, SOCK_STREAM, 0)
+        let bound = withUnsafePointer(to: &address) {
+            $0.withMemoryRebound(to: sockaddr.self, capacity: 1) { bind(fd, $0, socklen_t(MemoryLayout<sockaddr_un>.size)) }
+        }
+        // This user's programs only, before anyone can connect.
+        guard fd >= 0, bound == 0, chmod(path, 0o600) == 0, fcntl(fd, F_SETFL, O_NONBLOCK) == 0, listen(fd, 16) == 0 else {
+            let message = String(cString: strerror(errno))
+            if fd >= 0 { close(fd) }
+            unlink(path)
+            return failed(message)
+        }
+        listening = Self.accepting(fd, clients: clients, tooLong: tooLong, once: once, reply: reply)
+    }
+
+    /// Made off the main actor: a handler made on it would be taken to be its own, and stop the app when the queue
+    /// runs it.
+    private nonisolated static func accepting(_ fd: Int32, clients: OSAllocatedUnfairLock<Set<Int32>>, tooLong: Data?, once: Bool,
+                                              reply: @escaping @Sendable (Data) async -> Data?) -> DispatchSourceRead {
+        let source = DispatchSource.makeReadSource(fileDescriptor: fd, queue: queue)
+        source.setEventHandler {
+            while true {
+                let client = accept(fd, nil, nil)
+                guard client >= 0 else { return }
+                answer(client, clients: clients, tooLong: tooLong, once: once, reply: reply)
+            }
+        }
+        source.setCancelHandler { close(fd) }
+        source.resume()
+        return source
+    }
+
+    private func stop() {
+        listening?.cancel()
+        listening = nil
+        clients.withLock { $0.forEach { shutdown($0, SHUT_RDWR) } } // each one's reader then ends, and closes it
+    }
+
+    isolated deinit { stop() }
+
+    /// One program's connection: each line answered when its work is done, a slow one holding up no other, and
+    /// closed once the program has hung up (or, `once`, has its answer) and the last answer is sent.
+    private nonisolated static func answer(_ client: Int32, clients: OSAllocatedUnfairLock<Set<Int32>>, tooLong: Data?, once: Bool,
+                                           reply: @escaping @Sendable (Data) async -> Data?) {
+        var uid = uid_t(), gid = gid_t(), on: Int32 = 1
+        guard getpeereid(client, &uid, &gid) == 0, uid == getuid() else { return _ = close(client) }
+        _ = fcntl(client, F_SETFL, fcntl(client, F_GETFL) & ~O_NONBLOCK) // accept passes the listener's on
+        setsockopt(client, SOL_SOCKET, SO_NOSIGPIPE, &on, socklen_t(MemoryLayout<Int32>.size))
+        clients.withLock { _ = $0.insert(client) }
+        let (lines, feed) = AsyncStream.makeStream(of: Data?.self)
+        // Blocking reads on a thread of its own: an agent's connection stays open for as long as the agent runs.
+        Thread.detachNewThread { read(client, into: feed) }
+        let writing = NSLock()
+        Task.detached(priority: .utility) {
+            await withTaskGroup(of: Void.self) { answers in
+                for await line in lines {
+                    answers.addTask {
+                        var answer: Data?
+                        if let line { answer = await reply(line) } else { answer = tooLong }
+                        if var answer {
+                            answer.append(0x0A)
+                            writing.withLock { write(answer, to: client) }
+                        }
+                        if once { shutdown(client, SHUT_RDWR) }
+                    }
+                }
+            }
+            clients.withLock { _ = $0.remove(client) }
+            close(client)
+        }
+    }
+
+    private nonisolated static func write(_ data: Data, to client: Int32) {
+        data.withUnsafeBytes { bytes in
+            var sent = 0
+            while sent < bytes.count {
+                let count = Darwin.write(client, bytes.baseAddress! + sent, bytes.count - sent)
+                guard count > 0 else { return }
+                sent += count
+            }
+        }
+    }
+
+    /// Lines as they come; nil for a megabyte without a line's end, after which nothing more is read.
+    private nonisolated static func read(_ client: Int32, into feed: AsyncStream<Data?>.Continuation) {
+        var buffer = Data(), chunk = [UInt8](repeating: 0, count: 1 << 16)
+        while true {
+            let count = Darwin.read(client, &chunk, chunk.count)
+            guard count > 0 else { break }
+            buffer.append(contentsOf: chunk[..<count])
+            while let end = buffer.firstIndex(of: 0x0A) {
+                feed.yield(Data(buffer[buffer.startIndex..<end]))
+                buffer = Data(buffer[buffer.index(after: end)...])
+            }
+            if buffer.count >= 1 << 20 {
+                feed.yield(nil)
+                break
+            }
+        }
+        feed.finish()
     }
 }

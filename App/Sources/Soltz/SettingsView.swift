@@ -14,6 +14,8 @@ enum SettingsKey {
     static let lineHeight = "terminalLineHeight"
     /// Agents on this Mac may run commands on the connected hosts (Agents.swift); off unless turned on.
     static let agents = "agentAccess"
+    /// terminal-browser in a local shell may open, type into and focus local panes (PaneControl.swift); off unless turned on.
+    static let paneControl = "paneControl"
     /// A launch starts the agent that was in a reopened local shell where it left off (`Workspace.resumes`); on
     /// unless turned off.
     static let resume = "reopenAgents"
@@ -79,6 +81,7 @@ struct SettingsView: View {
     @AppStorage(SettingsKey.fontSize) private var fontSize = Theme.terminalSize
     @AppStorage(Updates.automatic) private var checksForUpdates = true
     @AppStorage(SettingsKey.agents) private var agents = false
+    @AppStorage(SettingsKey.paneControl) private var paneControl = false
     @AppStorage(SettingsKey.resume) private var resume = true
     @Environment(Workspace.self) private var workspace
     @ViewState private var families: [String] = []
@@ -110,28 +113,31 @@ struct SettingsView: View {
                 Toggle("Reopen Agents", isOn: $resume)
             }
             Section {
-                Toggle("Use Connected Hosts", isOn: $agents)
-                if agents, let socket = workspace.agentSocket?.path(percentEncoded: false) {
-                    // What an agent is given as its MCP server, e.g. `claude mcp add soltz -- nc -U "<socket>"`.
-                    Button("Copy MCP Server Command") {
-                        NSPasteboard.general.clearContents()
-                        NSPasteboard.general.setString("nc -U \"\(socket)\"", forType: .string)
+                // The copy button in the switch's own row: the card has no height for a row more.
+                LabeledContent("Use Connected Hosts") {
+                    if agents, let socket = workspace.agentSocket?.path(percentEncoded: false) {
+                        // What an agent is given as its MCP server, e.g. `claude mcp add soltz -- nc -U "<socket>"`.
+                        Button("Copy MCP Command") {
+                            NSPasteboard.general.clearContents()
+                            NSPasteboard.general.setString("nc -U \"\(socket)\"", forType: .string)
+                        }
                     }
+                    Toggle("Use Connected Hosts", isOn: $agents).labelsHidden().toggleStyle(.switch) // out of a row of its own it would be a checkbox
                 }
+                Toggle("Let Programs Open Panes", isOn: $paneControl)
+                    .help("terminal-browser, run in a terminal on this Mac, can open a terminal beside it, type into it and give it the keys; never a host’s session.")
             } header: {
                 Text("Agents")
             } footer: {
                 let given = workspace.agentsSetUp.map(\.rawValue).formatted(.list(type: .and))
-                Text("An agent on this Mac can run commands on the hosts that have a tab open here. It cannot connect to another host or read a saved login. So can any program run as you, while this is on."
+                Text("Agents reach only hosts with a tab open here, programs only local panes. While on, so can any program you run."
                     + (agents && !given.isEmpty ? " Added to \(given): start an agent again to use it." : ""))
             }
+            // No header of its own: the card has no height for one more (the version is the switch's second line).
             Section {
-                Toggle("Check Automatically", isOn: $checksForUpdates)
-            } header: {
-                HStack {
-                    Text("Updates")
-                    Spacer()
-                    Text("Version \(Updates.current)").foregroundStyle(.secondary)
+                Toggle(isOn: $checksForUpdates) {
+                    Text("Check for Updates Automatically")
+                    Text("Version \(Updates.current)")
                 }
             }
         }

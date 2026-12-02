@@ -17,6 +17,7 @@ public struct FilePaneView: View {
     private let transferTitle: ((Int) -> String)?
     private let onTransfer: (([FileEntry]) -> Void)?
     private let onEdit: (([FileEntry], URL?) -> Void)?
+    private let onEditor: (([FileEntry]) -> Void)?
     private let onReceive: (([FileEntry], any FileProvider, String) -> Void)?
 
     @ViewState private var paneID = UUID()
@@ -76,12 +77,14 @@ public struct FilePaneView: View {
     ///     to what dragging does); nil hides it.
     ///   - onEdit: opening files of a provider that is not this Mac (`TransferQueue.edit`) in the app chosen from
     ///     "Edit With", or in this Mac's text editor for nil; nil leaves them unopened.
+    ///   - onEditor: "Edit With" › Soltz Editor: the files in the app's own editor pane; nil leaves it out.
     ///   - onReceive: entries dropped on the pane, from Finder (`LocalFileProvider`) or another pane, with
     ///     their provider and the folder to copy them into; nil turns dropping off.
     public init(provider: any FileProvider, path: Binding<String>, selection: Binding<[FileEntry]> = .constant([]),
                 reloadID: Int = 0, source: AnyView? = nil, accessory: AnyView? = nil,
                 transferTitle: ((Int) -> String)? = nil,
                 onTransfer: (([FileEntry]) -> Void)? = nil, onEdit: (([FileEntry], URL?) -> Void)? = nil,
+                onEditor: (([FileEntry]) -> Void)? = nil,
                 onReceive: (([FileEntry], any FileProvider, String) -> Void)? = nil) {
         self.provider = provider
         _path = path
@@ -92,6 +95,7 @@ public struct FilePaneView: View {
         self.transferTitle = transferTitle
         self.onTransfer = onTransfer
         self.onEdit = onEdit
+        self.onEditor = onEditor
         self.onReceive = onReceive
     }
 
@@ -517,6 +521,10 @@ public struct FilePaneView: View {
             let files = items.filter { !$0.isDir }
             if !files.isEmpty, provider.isLocal || onEdit != nil {
                 Menu(provider.isLocal ? "Open With" : "Edit With") {
+                    if let onEditor {
+                        Button { onEditor(files) } label: { Label("Soltz Editor", systemImage: "chevron.left.forwardslash.chevron.right") }
+                        Divider()
+                    }
                     ForEach(Self.editors(for: files.map(\.name)), id: \.self) { app in
                         Button { open(files, with: app) } label: {
                             Label { Text(app.deletingPathExtension().lastPathComponent) } icon: { Image(nsImage: Self.menuIcon(app)) }

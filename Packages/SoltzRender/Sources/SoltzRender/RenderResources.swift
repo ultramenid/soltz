@@ -24,7 +24,7 @@ final class RenderResources: @unchecked Sendable {
         Out out;
         out.position = float4(at.x / frame.viewport.x * 2 - 1, 1 - (at.y - frame.top) / frame.viewport.y * 2, 0, 1);
         out.uv = mix(i.uv.xy, i.uv.zw, corner);
-        if (i.kind.x > 2.5) out.uv.x -= 0.5 * frame.top; // the light leans by the whole's y, not the band's
+        if (i.kind.x > 2.5 && i.kind.x < 3.5) out.uv.x -= 0.5 * frame.top; // the light leans by the whole's y, not the band's
         out.color = i.color;
         out.kind = i.kind.x;
         return out;
@@ -32,9 +32,12 @@ final class RenderResources: @unchecked Sendable {
     // kind 0 is a plain rectangle, 1 a glyph in its text's colour, 2 one with colours of its own, kept as strong
     // as its text is (dimmed text has dimmed emoji), 3 a band of light across a rectangle, leaning half a
     // pixel for each pixel down, strongest where x + y / 2 is uv.x and fading over uv.y pixels to either side. Texels are asked for by their place, not by a share
-    // of a side.
-    fragment float4 cell_fragment(Out in [[stage_in]], texture2d<float> grey [[texture(0)]], texture2d<float> coloured [[texture(1)]]) {
+    // of a side. 4 is an image a program sent, in a texture of its own, its colours not premultiplied, scaled smoothly.
+    fragment float4 cell_fragment(Out in [[stage_in]], texture2d<float> grey [[texture(0)]], texture2d<float> coloured [[texture(1)]],
+                                  texture2d<float> picture [[texture(2)]]) {
         constexpr sampler nearest(coord::pixel, filter::nearest);
+        constexpr sampler smooth(coord::pixel, filter::linear, address::clamp_to_edge);
+        if (in.kind > 3.5) { float4 c = picture.sample(smooth, in.uv); return float4(c.rgb * c.a, c.a); }
         if (in.kind > 2.5) { float d = (in.position.x + 0.5 * in.position.y - in.uv.x) / in.uv.y; return in.color * exp(-2.0 * d * d); }
         if (in.kind > 1.5) return coloured.sample(nearest, in.uv) * in.color.a;
         return in.color * (in.kind > 0.5 ? grey.sample(nearest, in.uv).r : 1.0);

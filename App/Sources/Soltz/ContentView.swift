@@ -107,6 +107,7 @@ private struct SettingsBridge: View {
     @AppStorage(SettingsKey.fontSize) private var fontSize = Theme.terminalSize
     @AppStorage(SettingsKey.lineHeight) private var lineHeight = Theme.terminalLineHeight
     @AppStorage(SettingsKey.agents) private var agents = false
+    @AppStorage(SettingsKey.paneControl) private var paneControl = false
     @ViewState private var fontTask: Task<Void, Never>?
 
     var body: some View {
@@ -121,6 +122,10 @@ private struct SettingsBridge: View {
             .onChange(of: agents, initial: true) { old, on in
                 workspace.serveAgents(on)
                 workspace.setUpAgents(on, changed: old != on)
+            }
+            .onChange(of: paneControl, initial: true) {
+                workspace.panesAllowed = $1
+                workspace.servePanes()
             }
             .onChange(of: nextFont, initial: true) { old, next in
                 fontTask?.cancel()
@@ -154,6 +159,7 @@ private struct EmptyWorkspaceHint: View {
             .dropDestination(for: Dragged.self) { drags, _ in
                 return drags.first.map(workspace.openTab(for:)) ?? false
             }
+            .overlay { FileDrop(onOver: { _ in }, onDrop: { workspace.openDropped($0, .tab) }) }
     }
 }
 
@@ -362,7 +368,7 @@ private struct FloatingPaneSlot: View {
         ZStack(alignment: .bottomTrailing) {
             if minimized {
                 Button { workspace.setMinimized(session.id, false) } label: {
-                    Label(workspace.label(of: session), systemImage: session.showsFiles ? TerminalSession.filesSymbol : "terminal")
+                    Label(workspace.label(of: session), systemImage: session.symbol)
                         .lineLimit(1).frame(maxWidth: Theme.floatingCapsule).fixedSize() // as wide as its name, to a point
                 }
                 .buttonStyle(Pill(font: Theme.chrome))
@@ -409,7 +415,15 @@ private struct PaneCard: View {
         let isSplit = !floating && layout.root?.isSplit == true
         let shape = RoundedRectangle(cornerRadius: Theme.paneRadius, style: .continuous)
         Group {
-            if session.showsFiles {
+            if let page = session.editor {
+                ClickObserving(content: EditorPane(session: session, page: page, buttons: AnyView(PaneButtons(session: session, floating: floating, isSplit: isSplit, narrow: narrow))),
+                               unseen: hidden,
+                               onClick: { workspace.activatePane(of: session.id) })
+            } else if let page = session.web {
+                ClickObserving(content: WebPane(session: session, page: page, buttons: AnyView(PaneButtons(session: session, floating: floating, isSplit: isSplit, narrow: narrow))),
+                               unseen: hidden,
+                               onClick: { workspace.activatePane(of: session.id) })
+            } else if session.showsFiles {
                 // In a hosting view of its own so that a click anywhere in it makes the pane active (`ClickObserving`).
                 ClickObserving(content: FilesPane(session: session, buttons: AnyView(PaneButtons(session: session, floating: floating, isSplit: isSplit, narrow: narrow)))
                                    .environment(workspace).environment(\.filesStyle, .soltz),
@@ -421,6 +435,7 @@ private struct PaneCard: View {
                     SoltzTerminalView(session.terminal, unseen: hidden, animated: Theme.motion != nil) {
                         workspace.activatePane(of: session.id)
                     }
+                    .overlay(alignment: .topTrailing) { if !hidden { FindBar(session: session) } }
                     .padding(.horizontal, 8)
                     .padding(.bottom, 8)
                 }
@@ -429,8 +444,9 @@ private struct PaneCard: View {
                 .glassEffect(.regular, in: shape)
             }
         }
-        // Which pane of a split has the keys: the others step back, and the outline moves to it.
-        .opacity(isActive || !isSplit ? 1 : Theme.paneUnfocused)
+        // Which pane of a split has the keys: the others step back, and the outline moves to it. A page does not: it
+        // is opaque, and faded it lets the glass through it.
+        .opacity(isActive || !isSplit || session.web != nil ? 1 : Theme.paneUnfocused)
         .overlay {
             if isActive && isSplit {
                 shape.strokeBorder(.primary.opacity(Theme.paneOutline), lineWidth: 1).allowsHitTesting(false).transition(.opacity)
@@ -442,7 +458,11 @@ private struct PaneCard: View {
         // A host or a session dragged here from the sidebar is new work beside this pane; a tab dragged here from
         // the strip joins it, and so does another pane, dragged by its header (`PaneDrop` takes the drag).
         // Keep `PaneDrop` mounted and toggle `isHidden` so switching tabs or maximizing never reallocates NSViews.
-        .overlay { if !floating { PaneDrop(hidden: hidden, onDragOver: dragOver, onDrop: drop).allowsHitTesting(false) } }
+        .overlay {
+            if !floating {
+                PaneDrop(hidden: hidden, onDragOver: dragOver, onDrop: drop, onFilesOver: filesOver, onFilesDrop: dropFiles).allowsHitTesting(false)
+            }
+        }
         .overlay { if !floating { PaneDropOverlay(sessionID: session.id, shape: shape) } }
         .onGeometryChange(for: Bool.self) { $0.size.width < Theme.paneNarrow } action: { narrow = $0 }
         .padding(floating ? 0 : Theme.paneGap / 2)
@@ -473,6 +493,38 @@ private struct PaneCard: View {
         let taken = side.map { workspace.openPane(for: drag, beside: session.id, $0) } ?? workspace.swap(drag, with: session.id)
         Workspace.drags.notice("a \(drag.kind.rawValue, privacy: .public) dropped on a pane, \(side?.rawValue ?? "middle", privacy: .public): \(taken ? "taken" : "refused", privacy: .public)")
         return taken
+    }
+
+    /// Where files from Finder over the pane go: beside it (`.some(side)`), into its own editor (`.some(nil)`), or to
+    /// what is under the catcher (nil): a terminal pastes their paths, a files pane uploads them. Near an edge they
+    /// are always a new pane there; a page has no use for them, and a host's editor shows the host's files.
+    private func fileTarget(_ urls: [URL], _ zone: PaneDrop.Zone) -> SplitPosition?? {
+        if zone.edge || session.web != nil { return .some(zone.side) }
+        guard session.editor != nil else { return nil }
+        let folder = urls.contains { (try? $0.resourceValues(forKeys: [.isDirectoryKey]))?.isDirectory == true }
+        return session.args == nil && !folder ? .some(nil) : .some(zone.side)
+    }
+
+    /// Files from Finder are over this pane, there, or left it (neither). False when what is under takes them.
+    private func filesOver(_ urls: [URL]?, _ zone: PaneDrop.Zone?) -> Bool {
+        let mine = Workspace.panel + session.id
+        guard let urls, let zone, let target = fileTarget(urls, zone) else {
+            if workspace.dropTarget == mine { workspace.dropTarget = nil }
+            return false
+        }
+        if workspace.dropTarget != mine { workspace.dropTarget = mine }
+        if workspace.dropSide != target { workspace.dropSide = target }
+        return true
+    }
+
+    private func dropFiles(_ urls: [URL], _ zone: PaneDrop.Zone) -> Bool {
+        guard let target = fileTarget(urls, zone) else { return false }
+        workspace.activatePane(of: session.id)
+        guard let side = target else {
+            for url in urls { session.editor?.open(url.standardizedFileURL.path(percentEncoded: false), keep: true) }
+            return true
+        }
+        return workspace.openDropped(urls, .beside(side))
     }
 
     private static let homePath = FileManager.default.homeDirectoryForCurrentUser.path(percentEncoded: false).trimmingCharacters(in: ["/"])
@@ -508,7 +560,7 @@ private struct PaneHeader: View {
                             .foregroundStyle(.secondary).accessibilityHidden(true)
                     }
                 }
-                .frame(width: Theme.paneIcon + 2, height: Theme.paneIcon + 2)
+                .frame(width: AgentMark.side(Theme.paneIcon), height: AgentMark.side(Theme.paneIcon))
                 Text(label).font(Theme.chromeStrong).lineLimit(1)
                 if let cwd = session.cwd {
                     Text(PaneCard.abbreviated(cwd)).font(Theme.chromeRegular).foregroundStyle(.secondary).lineLimit(1).truncationMode(.head)
@@ -519,6 +571,17 @@ private struct PaneHeader: View {
             .frame(maxHeight: .infinity)
             .contentShape(.rect)
             .draggable(Dragged(kind: .pane, id: session.id)) { DragChip(title: label, systemImage: "terminal") }
+            // A page on a port its programs listen on, a click away. Said as it is: a number in a key of words is
+            // grouped as the region writes thousands, and a port read `:53.750`.
+            if !narrow, !floating {
+                ForEach(session.ports.prefix(2), id: \.self) { port in
+                    Button { workspace.preview(port, beside: session) } label: {
+                        Label { Text(verbatim: ":\(port)") } icon: { Image(systemName: "globe") }.fixedSize()
+                    }
+                    .buttonStyle(Pill(height: 18, font: Theme.chrome.monospacedDigit()))
+                    .help(Text(verbatim: "A program in this pane serves localhost:\(port). Open it in a page beside the pane"))
+                }
+            }
             PaneButtons(session: session, floating: floating, isSplit: isSplit, narrow: narrow)
         }
         .padding(.leading, 12)
@@ -545,8 +608,10 @@ private struct PaneButtons: View {
                 button("Minimize", "minus") { workspace.setMinimized(session.id, true) }
             } else {
                 if !narrow {
-                    button("Split Right", "rectangle.split.2x1") { workspace.split(.right) }
-                    button("Split Down", "rectangle.split.1x2") { workspace.split(.below) }
+                    // What the new pane is to be is asked, as "+" asks of a tab (⌘D and ⇧⌘ with an arrow ask
+                    // nothing: another like this one).
+                    add("New Pane at the Right", "rectangle.split.2x1", .right)
+                    add("New Pane Below", "rectangle.split.1x2", .below)
                 }
                 button(maximized ? "Restore Pane" : "Maximize Pane",
                        maximized ? "arrow.down.right.and.arrow.up.left" : "arrow.up.left.and.arrow.down.right") { workspace.toggleMaximize() }
@@ -555,6 +620,16 @@ private struct PaneButtons: View {
             }
             button("Close Pane", "xmark") { workspace.close(session.id) }
         }
+    }
+
+    private func add(_ title: String, _ symbol: String, _ placement: Placement) -> some View {
+        Menu { NewItems(source: session, placement: placement) } label: {
+            Image(systemName: symbol).font(.system(size: Theme.paneIcon)).foregroundStyle(.secondary)
+                .frame(width: Theme.paneButton, height: Theme.paneButton).contentShape(.rect)
+        }
+        .menuStyle(.button).buttonStyle(.plain).menuIndicator(.hidden).fixedSize()
+        .help(title + ": a terminal, an agent, an editor, files or a page")
+        .accessibilityLabel(title)
     }
 
     private func button(_ title: String, _ symbol: String, action: @escaping () -> Void) -> some View {
@@ -664,6 +739,13 @@ private struct ClickObserving<Content: View>: NSViewRepresentable {
         (host.unseen, host.onClick) = (unseen, onClick)
     }
 
+    /// The pane's content takes the room it is given. Unanswered, SwiftUI asks Auto Layout what all of it would fit
+    /// in, every view in the pane with it, each time the content's own SwiftUI changes anything: each step of a
+    /// scroll in an editor, a file list or a page, a sixth of the step's time.
+    func sizeThatFits(_ proposal: ProposedViewSize, nsView _: Host, context _: Context) -> CGSize? {
+        proposal.replacingUnspecifiedDimensions()
+    }
+
     final class Host: NSView {
         let inner: NSHostingView<Content>
         var onClick: () -> Void = {}
@@ -757,6 +839,8 @@ private struct PaneDrop: NSViewRepresentable {
     struct Zone {
         let side: SplitPosition
         let middle: Bool
+        /// In the outer sixth each way: files from Finder there are a new pane, not the pane's own.
+        let edge: Bool
     }
 
     /// Hidden panes keep their catcher mounted (avoiding NSView teardown on tab switches) while ignoring drags.
@@ -765,24 +849,38 @@ private struct PaneDrop: NSViewRepresentable {
     let onDragOver: (Dragged?, Zone?) -> Bool
     /// It was dropped there; false when it cannot land here.
     let onDrop: (Dragged, Zone) -> Bool
+    /// Files from Finder are over the pane, there; neither when they left. False when the pane does not take them
+    /// there: they go on to the view under it, the terminal or the file list.
+    let onFilesOver: ([URL]?, Zone?) -> Bool
+    let onFilesDrop: ([URL], Zone) -> Bool
 
     func makeNSView(context _: Context) -> Catcher {
         let view = Catcher()
         view.isHidden = hidden
-        view.registerForDraggedTypes([Dragged.pasteboardType])
+        view.registerForDraggedTypes([Dragged.pasteboardType, .fileURL])
         return view
     }
 
     func updateNSView(_ view: Catcher, context _: Context) {
         if view.isHidden != hidden { view.isHidden = hidden }
         (view.onDragOver, view.onDrop) = (onDragOver, onDrop)
+        (view.onFilesOver, view.onFilesDrop) = (onFilesOver, onFilesDrop)
     }
 
     final class Catcher: NSView {
         var onDragOver: (Dragged?, Zone?) -> Bool = { _, _ in false }
         var onDrop: (Dragged, Zone) -> Bool = { _, _ in false }
+        var onFilesOver: ([URL]?, Zone?) -> Bool = { _, _ in false }
+        var onFilesDrop: ([URL], Zone) -> Bool = { _, _ in false }
         private var cachedSequence: Int?
         private var cachedDrag: Dragged?
+        private var filesSequence: Int?
+        private var cachedFiles: [URL] = []
+        /// The view under this one that has the files while the pane does not take them: AppKit offers them to this
+        /// view alone, so it hands them on, as the system would have.
+        private weak var beneath: NSView?
+        /// What `beneath` said as the drag entered it.
+        private var entered: NSDragOperation = []
 
         override func hitTest(_: NSPoint) -> NSView? { nil }
 
@@ -790,12 +888,54 @@ private struct PaneDrop: NSViewRepresentable {
 
         /// One of the operations the drag allows; none when it cannot land here.
         override func draggingUpdated(_ sender: any NSDraggingInfo) -> NSDragOperation {
+            if dragged(sender) == nil, !files(sender).isEmpty { return filesUpdated(sender) }
             guard let drag = dragged(sender), onDragOver(drag, zone(of: sender)) else {
                 left()
                 return []
             }
             let allowed = sender.draggingSourceOperationMask
             return [NSDragOperation.copy, .move, .generic].first(where: allowed.contains) ?? .generic
+        }
+
+        private func filesUpdated(_ sender: any NSDraggingInfo) -> NSDragOperation {
+            if onFilesOver(files(sender), zone(of: sender)) {
+                hand(to: nil, sender)
+                return .copy
+            }
+            let view = under(sender)
+            guard let view else {
+                hand(to: nil, sender)
+                return []
+            }
+            guard view === beneath else {
+                hand(to: view, sender)
+                entered = view.draggingEntered(sender)
+                return entered
+            }
+            // As AppKit does: a view that does not follow the drag (a terminal) keeps what it said as it entered.
+            let method = { (type: AnyClass) in class_getInstanceMethod(type, #selector(NSView.draggingUpdated(_:))).map(method_getImplementation) }
+            return method(type(of: view)) != method(NSView.self) ? view.draggingUpdated(sender) : entered
+        }
+
+        /// The view under the pointer that asks for what the drag carries, as AppKit would find it without this one.
+        private func under(_ sender: any NSDraggingInfo) -> NSView? {
+            guard let frame = window?.contentView?.superview else { return nil }
+            let types = Set(sender.draggingPasteboard.types ?? [])
+            var view = frame.hitTest(sender.draggingLocation)
+            while let found = view, found.isHidden || Set(found.registeredDraggedTypes).isDisjoint(with: types) { view = found.superview }
+            return view === self ? nil : view
+        }
+
+        /// The drag leaves the view it was handed to, if any, for `view`.
+        private func hand(to view: NSView?, _ sender: (any NSDraggingInfo)?) {
+            if beneath !== view { beneath?.draggingExited(sender) }
+            beneath = view
+        }
+
+        private func files(_ sender: any NSDraggingInfo) -> [URL] {
+            let seq = sender.draggingSequenceNumber
+            if filesSequence != seq { (filesSequence, cachedFiles) = (seq, FileDrop.files(on: sender.draggingPasteboard)) }
+            return cachedFiles
         }
 
         private func dragged(_ sender: any NSDraggingInfo) -> Dragged? {
@@ -812,24 +952,83 @@ private struct PaneDrop: NSViewRepresentable {
             let point = convert(sender.draggingLocation, from: nil)
             let x = point.x / max(bounds.width, 1), down = (isFlipped ? point.y : bounds.height - point.y) / max(bounds.height, 1)
             let side: SplitPosition = min(x, 1 - x) < min(down, 1 - down) ? (x < 0.5 ? .left : .right) : (down < 0.5 ? .top : .bottom)
-            return Zone(side: side, middle: abs(x - 0.5) < 0.2 && abs(down - 0.5) < 0.2)
+            return Zone(side: side, middle: abs(x - 0.5) < 0.2 && abs(down - 0.5) < 0.2,
+                        edge: min(x, 1 - x, down, 1 - down) < 1.0 / 6)
         }
 
-        private func left() { _ = onDragOver(nil, nil) }
-        override func draggingExited(_: (any NSDraggingInfo)?) { left() }
-        override func draggingEnded(_: any NSDraggingInfo) {
-            cachedSequence = nil
-            cachedDrag = nil
+        private func left() {
+            _ = onDragOver(nil, nil)
+            _ = onFilesOver(nil, nil)
+        }
+        override func draggingExited(_ sender: (any NSDraggingInfo)?) {
+            left()
+            hand(to: nil, sender)
+        }
+        override func draggingEnded(_ sender: any NSDraggingInfo) {
+            // Optional for a destination, and NSView has none: sent unasked, it throws inside the drag and the drag never ends.
+            if let beneath, beneath.responds(to: #selector(NSDraggingDestination.draggingEnded(_:))) { beneath.draggingEnded(sender) }
+            beneath = nil
+            (cachedSequence, cachedDrag, filesSequence, cachedFiles) = (nil, nil, nil, [])
             left()
         }
         override func prepareForDragOperation(_: any NSDraggingInfo) -> Bool { true }
 
         override func performDragOperation(_ sender: any NSDraggingInfo) -> Bool {
-            let drag = dragged(sender)
+            let drag = dragged(sender), files = drag == nil ? files(sender) : []
             cachedSequence = nil
             cachedDrag = nil
             left()
-            return drag.map { onDrop($0, zone(of: sender)) } ?? false
+            if let drag { return onDrop(drag, zone(of: sender)) }
+            guard !files.isEmpty else { return false }
+            if onFilesOver(files, zone(of: sender)) {
+                left()
+                return onFilesDrop(files, zone(of: sender))
+            }
+            guard let view = beneath ?? under(sender) else { return false }
+            let taken = view.prepareForDragOperation(sender) && view.performDragOperation(sender)
+            if taken { view.concludeDragOperation(sender) }
+            return taken
+        }
+    }
+}
+
+/// Takes files and folders from Finder (`Workspace.openDropped`) over the strip or the empty panel. An AppKit view
+/// asking for files only, so the app's own drags (a file promise, never a file's URL) still reach what is under it;
+/// clicks pass through.
+struct FileDrop: NSViewRepresentable {
+    let onOver: (Bool) -> Void
+    let onDrop: ([URL]) -> Bool
+
+    /// This Mac's files a drag carries: none for anything else.
+    static func files(on pasteboard: NSPasteboard) -> [URL] {
+        pasteboard.readObjects(forClasses: [NSURL.self], options: [.urlReadingFileURLsOnly: true]) as? [URL] ?? []
+    }
+
+    func makeNSView(context _: Context) -> Catcher {
+        let view = Catcher()
+        view.registerForDraggedTypes([.fileURL])
+        return view
+    }
+
+    func updateNSView(_ view: Catcher, context _: Context) { (view.onOver, view.onDrop) = (onOver, onDrop) }
+
+    final class Catcher: NSView {
+        var onOver: (Bool) -> Void = { _ in }
+        var onDrop: ([URL]) -> Bool = { _ in false }
+
+        override func hitTest(_: NSPoint) -> NSView? { nil }
+        override func draggingEntered(_ sender: any NSDraggingInfo) -> NSDragOperation { draggingUpdated(sender) }
+        override func draggingUpdated(_ sender: any NSDraggingInfo) -> NSDragOperation {
+            let some = !FileDrop.files(on: sender.draggingPasteboard).isEmpty
+            onOver(some)
+            return some ? .copy : []
+        }
+        override func draggingExited(_: (any NSDraggingInfo)?) { onOver(false) }
+        override func draggingEnded(_: any NSDraggingInfo) { onOver(false) }
+        override func prepareForDragOperation(_: any NSDraggingInfo) -> Bool { true }
+        override func performDragOperation(_ sender: any NSDraggingInfo) -> Bool {
+            onOver(false)
+            return onDrop(FileDrop.files(on: sender.draggingPasteboard))
         }
     }
 }
@@ -918,6 +1117,13 @@ private struct BottomBar: View {
         }
         .padding(.horizontal, Theme.paneMargin)
         .frame(height: Theme.bottomBar)
+        // Files and folders from Finder anywhere on the strip are a new tab; the end of the strip is lit for them.
+        .overlay {
+            FileDrop { over in
+                if over, workspace.dropTarget != Workspace.stripEnd { workspace.dropTarget = Workspace.stripEnd }
+                else if !over, workspace.dropTarget == Workspace.stripEnd { workspace.dropTarget = nil }
+            } onDrop: { workspace.openDropped($0, .tab) }
+        }
     }
 }
 
@@ -929,15 +1135,14 @@ private struct BottomBarPlusButton: View {
         // "+" asks what to open, the host's terminal or its files. It marks the end of the strip too: a tab
         // dropped on the bar beyond it goes last, a sidebar row opens its tab.
         Menu {
-            NewTabItems(terminal: { workspace.duplicate(workspace.activeSession, .tab, files: false) },
-                        files: workspace.activeSession?.args == nil ? nil : { workspace.showFiles(for: workspace.activeSession) })
+            NewItems(source: workspace.activeSession)
         } label: {
             Image(systemName: "plus").font(Theme.chromeStrong).frame(width: Theme.tabBar, height: Theme.tabBar)
                 .contentShape(.circle).glassEffect(.regular.interactive(), in: .circle)
         }
         .menuStyle(.button).buttonStyle(.plain).menuIndicator(.hidden).fixedSize()
         .onGeometryChange(for: CGRect.self) { $0.frame(in: .global) } action: { workspace.plusFrame = $0 }
-        .help("New tab on this host, in the current directory: its terminal or its files (⇧⌘+)")
+        .help("New tab where the pane on screen is: a terminal, an agent, an editor, files or a page (⇧⌘+)")
         .accessibilityLabel("New Tab")
         .overlay { if atEnd { Circle().strokeBorder(.tint, lineWidth: 2).allowsHitTesting(false).transition(.opacity) } }
         .animation(Theme.motion, value: atEnd)
@@ -971,17 +1176,6 @@ private struct BottomBarStatus: View {
             }
         }
         .animation(Theme.motion, value: status) // Connecting… turning into Connected, or another pane's state
-    }
-}
-
-/// What "+" opens on a host: its terminal, or its files. This Mac has terminals only (its files are Finder's).
-struct NewTabItems: View {
-    let terminal: () -> Void
-    let files: (() -> Void)?
-
-    var body: some View {
-        Button("Terminal", systemImage: "terminal", action: terminal)
-        Button("Files", systemImage: TerminalSession.filesSymbol) { files?() }.disabled(files == nil)
     }
 }
 
@@ -1026,11 +1220,11 @@ private struct TabChip: View {
                         .transition(Theme.arrival)
                 }
             }
-            .frame(width: 12, height: 12)
+            .frame(width: AgentMark.side(9), height: AgentMark.side(9))
             .animation(Theme.motion, value: isPinned)
             .animation(Theme.motion, value: ended)
             .animation(Theme.motion, value: agent)
-            if files { Image(systemName: TerminalSession.filesSymbol).font(.system(size: 9)).accessibilityHidden(true) }
+            if let session, files || session.web != nil || session.editor != nil { Image(systemName: session.symbol).font(.system(size: 9)).accessibilityHidden(true) }
             Text(title).lineLimit(1).frame(maxWidth: isActive ? Theme.tabTitle : width).fixedSize() // the tab shown reads in full
         }
         .font(isActive ? Theme.chromeStrong : Theme.chrome)
@@ -1057,7 +1251,7 @@ private struct TabChip: View {
             Button(isPinned ? "Unpin Tab" : "Pin Tab") { workspace.togglePin(tab.id) }
             Button("Close Tab") { workspace.closeTab(tab.id) }
         }
-        .draggable(Dragged(kind: .tab, id: tab.id)) { DragChip(title: title, systemImage: files ? TerminalSession.filesSymbol : "terminal") }
+        .draggable(Dragged(kind: .tab, id: tab.id)) { DragChip(title: title, systemImage: session?.symbol ?? "terminal") }
         // A tab dropped here takes this place, before this one; a sidebar row opens its tab.
         .dropDestination(for: Dragged.self) { drags, _ in
             springLoadTask?.cancel()

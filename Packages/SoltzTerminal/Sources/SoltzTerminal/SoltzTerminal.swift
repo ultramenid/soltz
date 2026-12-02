@@ -27,6 +27,9 @@ public struct SoltzTerminalSize: Sendable, Equatable {
 public final class SoltzTerminalModel {
     private static let liveModels = NSHashTable<SoltzTerminalModel>.weakObjects()
     private static var systemColorsObserver: NSObjectProtocol?
+    /// The system going light or dark by itself (Auto, or the user in System Settings) while the app follows it: only
+    /// a change of Settings' own choice calls `syncAppearance` otherwise, and the terminals kept the other palette.
+    private static var appearanceObserver: NSKeyValueObservation?
 
     /// The terminal's view, which lives as long as the model: SwiftUI mounts it and takes it down (`SoltzTerminalView`),
     /// and the screen and its scrollback stay across a change of tab.
@@ -58,6 +61,8 @@ public final class SoltzTerminalModel {
     public var onCall: ((String?) -> Void)?
     /// The terminal has the keys.
     public var isFocused: Bool { view.hasKeys }
+    /// How many frames it has drawn: what a measurement of its scrolling counts.
+    public var framesDrawn: Int { view.framesDrawn }
 
     /// Updates every open terminal's font when the configuration changed.
     @discardableResult
@@ -117,6 +122,11 @@ public final class SoltzTerminalModel {
         colour(dark: Self.isDark)
         Self.liveModels.add(self)
         // One for the process: the accent's colour is the selection's in every open terminal.
+        if Self.appearanceObserver == nil, let app = NSApp {
+            Self.appearanceObserver = app.observe(\.effectiveAppearance) { _, _ in
+                DispatchQueue.main.async { Self.syncAppearance() }
+            }
+        }
         if Self.systemColorsObserver == nil {
             Self.systemColorsObserver = NotificationCenter.default.addObserver(forName: NSColor.systemColorsDidChangeNotification, object: nil, queue: .main) { _ in
                 MainActor.assumeIsolated { Self.syncAppearance() }
@@ -261,6 +271,17 @@ public final class SoltzTerminalModel {
         return true
     }
 
+    /// Its programs run on this Mac: they may hand images over in shared memory (terminal-browser's frames). Never
+    /// for a host's, which would be naming this Mac's shared memory.
+    public func allowSharedMemoryImages() { view.withTerminal { $0.allowSharedMemoryImages() } }
+
+    /// Find in the scrollback and on the screen: the newest match of `text` is selected and shown; "" ends the find.
+    /// Which match is selected (1 the newest) and how many there are.
+    public func find(_ text: String) -> (current: Int?, total: Int) { view.find(text) }
+
+    /// The next match up through the history (`older`), or back down.
+    public func findAgain(older: Bool) -> (current: Int?, total: Int) { view.findAgain(older: older) }
+
     /// Output from the remote side, from any thread: it returns when the terminal has taken the bytes.
     public nonisolated func feed(_ data: Data) {
         view.feed(data)
@@ -276,6 +297,12 @@ public final class SoltzTerminalModel {
 
     /// A setting as the view takes it: no family for a blank one, and a size and a line height that are numbers a
     /// line can be drawn at (settings can arrive from synced data).
+    /// The font a terminal with these settings draws in, for text beside it that is to read the same (the editor's).
+    @MainActor public static func plainFont(family: String?, size: Double) -> NSFont {
+        let font = font(family: family, size: size, lineHeight: 1)
+        return TerminalFonts.plain(named: font.name, size: font.size)
+    }
+
     nonisolated static func font(family: String?, size: Double, lineHeight: Double) -> (name: String?, size: CGFloat, lineHeight: CGFloat) {
         let family = (family ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
         return (family.isEmpty ? nil : family, size.isFinite && size > 0 ? min(size, 200) : 13,

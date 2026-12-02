@@ -65,7 +65,8 @@ private final class Heard: @unchecked Sendable { var free: Bool?; var bytes = Da
     let least = { (now: TimeInterval, attended: TimeInterval?) in
         TerminalSurface.least(now: now, brisk: 0, attended: attended, display: 120)
     }
-    #expect(least(10, 9.5) == 1.0 / 60) // typed in half a second ago, with the keys: the echo is not held back
+    #expect(least(10, 9.5) == 1.0 / 120) // typed in half a second ago, with the keys: at ProMotion's rate
+    #expect(TerminalSurface.least(now: 10, brisk: 0, attended: 9.5, display: 60) == 1.0 / 60) // on a display of 60 Hz
     #expect(least(10, 8) == 1.0 / 20) // typed in, but two seconds ago: a program printing on its own
     #expect(least(10, nil) == 1.0 / 20) // without the keys
     #expect(TerminalSurface.least(now: 10, brisk: 10.2, attended: nil, display: 120) == 1.0 / 120) // scrolling

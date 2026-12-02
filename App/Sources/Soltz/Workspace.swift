@@ -90,6 +90,7 @@ final class Workspace {
                     size: font.size,
                     lineHeight: font.lineHeight
                 )
+                for session in sessions.values { session.editor?.font = font } // the editors read as the terminals do
             }
         }
     }
@@ -131,14 +132,56 @@ final class Workspace {
     @ObservationIgnored var notify: ((String, Notice) -> Void)?
     @ObservationIgnored var noticeTaps: AnyObject?
     @ObservationIgnored var noticeSettle = Duration.seconds(2)
-    /// The panes the user was told of and has not come to since: how many is the number on the Dock icon.
-    @ObservationIgnored var noticed: Set<String> = [] {
-        didSet { NSApp?.dockTile.badgeLabel = noticed.isEmpty ? nil : "\(noticed.count)" }
+    /// The panes the user was told of and has not come to since: the sidebar's Needs You (`needing`), and how many
+    /// is the number on the Dock icon.
+    var noticed: Set<String> = [] {
+        didSet {
+            NSApp?.dockTile.badgeLabel = noticed.isEmpty ? nil : "\(noticed.count)"
+            if told.keys.contains(where: { !noticed.contains($0) }) { told = told.filter { noticed.contains($0.key) } }
+        }
+    }
+    /// The git repositories the panes are in, and those kept by hand, by `Project.id` (Projects.swift).
+    var projects: [String: Project] = Dictionary(
+        (UserDefaults.standard.stringArray(forKey: "pinnedProjects") ?? []).compactMap { id in
+            let parts = id.split(separator: "\0", maxSplits: 1).map(String.init)
+            return parts.count == 2 ? (id, Project(host: parts[0], root: parts[1])) : nil
+        }, uniquingKeysWith: { first, _ in first })
+    /// The projects kept in the sidebar with no tab in them, by id: this Mac's own list, as its closed rows are.
+    var pinned: [String] = UserDefaults.standard.stringArray(forKey: "pinnedProjects") ?? [] {
+        didSet { UserDefaults.standard.set(pinned, forKey: "pinnedProjects") }
+    }
+    /// What each of them was told for, and since when.
+    private(set) var told: [String: (said: String, since: Date)] = [:]
+
+    /// The panes whose agents need the user, for the sidebar's list and its key: one asking before one that
+    /// stopped, the one waiting longest first. Every ADE's users ask which agent needs them, and to be taken there.
+    var needing: [TerminalSession] {
+        noticed.compactMap { sessions[$0] }.sorted {
+            let (first, second) = ($0.agent == .asking ? 0 : 1, $1.agent == .asking ? 0 : 1)
+            return first != second ? first < second : (told[$0.id]?.since ?? .distantPast) < (told[$1.id]?.since ?? .distantPast)
+        }
+    }
+
+    /// Window › Show Next Agent: the pane that needs the user most.
+    func showNeeding() {
+        guard let next = needing.first else { return }
+        noticed.remove(next.id) // come to, whether or not the app is in front
+        reveal(next.id)
+    }
+
+    /// `session` is among those that need the user, for what it `said`; one already there keeps its place.
+    func tell(of session: TerminalSession, _ said: String) {
+        noticed.insert(session.id)
+        told[session.id] = (said, told[session.id]?.since ?? .now)
     }
     /// Where agents reach the connected hosts while Settings lets them (Agents.swift), and what listens there.
     let agentSocket: URL?
-    @ObservationIgnored var agentListener: NWListener?
-    @ObservationIgnored var agentConnections: [ObjectIdentifier: NWConnection] = [:]
+    @ObservationIgnored let agentServer = LineServer()
+    /// Where terminal-browser in a local shell opens and drives panes while Settings lets it (PaneControl.swift).
+    let paneSocket: URL?
+    @ObservationIgnored let paneServer = LineServer()
+    /// Settings' "Let Programs Open Panes": the socket answers either way, with the methods only while it is on.
+    @ObservationIgnored var panesAllowed = false
     /// The agents on this Mac whose settings have Soltz's server (`AgentSetup`), as Settings shows them.
     var agentsSetUp: [AgentSetup.Agent] = []
 
@@ -147,6 +190,8 @@ final class Workspace {
     init(dataDir: URL? = nil, keychain: Keychain = .memory) {
         savedURL = dataDir?.appending(path: "workspace.json")
         agentSocket = dataDir?.appending(path: "mcp.sock")
+        paneSocket = dataDir?.appending(path: "terminal-browser.sock")
+        if let paneSocket { Self.takeTerminalEnvironment(socket: paneSocket) }
         do {
             core = try dataDir.map { try Core.withDataDir(dataDir: $0.path(percentEncoded: false), keychain: keychain) } ?? Core()
         } catch {
@@ -160,8 +205,6 @@ final class Workspace {
         if let scrollMonitor { NSEvent.removeMonitor(scrollMonitor) }
         pathMonitor?.cancel()
         for observer in notificationObservers { NotificationCenter.default.removeObserver(observer) }
-        agentListener?.cancel()
-        for connection in agentConnections.values { connection.cancel() }
     }
 
     static func key(_ tabId: String) -> String { "split:\(tabId)" }
@@ -404,7 +447,7 @@ final class Workspace {
 
     /// `ending` false leaves its sessions open: they are on their way somewhere else (`lift`).
     func closeTab(_ tabId: String, ending: Bool = true) {
-        guard let tab = layout.splitTabs.first(where: { $0.id == tabId }) else { return }
+        guard let tab = layout.splitTabs.first(where: { $0.id == tabId }), !ending || letsUnsavedGo(tab.root.sessionIds) else { return }
         // The tab beside it in the strip takes its place on screen: the next one, else the one before.
         let strip = tabs
         let beside = layout.activeSplitTabId != tabId ? nil : strip.firstIndex { $0.id == tabId }.flatMap { index in
@@ -437,7 +480,7 @@ final class Workspace {
 
     /// Closes the pane showing `sessionId`, floating or in whichever tab; the tab and the pane shown before stay shown.
     func close(_ sessionId: String) {
-        guard lift(sessionId) else { return }
+        guard letsUnsavedGo([sessionId]), lift(sessionId) else { return }
         end(sessionId)
         focusActive()
     }
@@ -494,23 +537,30 @@ final class Workspace {
     func activatePane(of sessionId: String) {
         guard let leaf = layout.root?.findLeaf(session: sessionId), leaf.id != layout.activePaneId else { return }
         layout.setActivePane(leaf.id)
+        sessions[sessionId].map { refreshProject(of: $0) }
     }
 
     func focusActive() {
-        activeSession?.terminal.focus()
+        activeSession.map { refreshProject(of: $0) }
+        // A files pane's or an editor's shell is unseen: the keys go to what the pane shows.
+        if let page = activeSession?.web { page.focus() } else if let editor = activeSession?.editor { editor.focus() } else { activeSession?.terminal.focus() }
     }
 
     // MARK: - Sessions
 
-    /// A shell on this Mac, in `folder` (the pane's it was opened from) or, without one, at home.
-    func newLocalTerminal(_ placement: Placement = .tab, in folder: String? = nil) {
+    /// A shell on this Mac, in `folder` (the pane's it was opened from) or, without one, at home; `command` is typed
+    /// into it (`PaneControl`).
+    @discardableResult
+    func newLocalTerminal(_ placement: Placement = .tab, in folder: String? = nil, typing command: String? = nil) -> TerminalSession {
         let session = TerminalSession(title: "Local", font: font)
         add(session, placement)
-        openLocal(session, in: folder)
+        openLocal(session, in: folder, typing: command)
+        return session
     }
 
     /// `command` is typed into the new shell: what brings an agent back (`reopen`).
     private func openLocal(_ session: TerminalSession, in folder: String? = nil, typing command: String? = nil) {
+        session.terminal.allowSharedMemoryImages()
         Task {
             do {
                 session.attach(try await core.openLocalShell(sink: session.sink, cols: 80, rows: 24, cwd: folder))
@@ -551,9 +601,13 @@ final class Workspace {
                            let front = session.front
                            return .init(hostID: session.hostID, coreID: session.args?["persist"] == true ? session.coreID : nil,
                                         title: session.title, name: session.name, files: session.showsFiles,
-                                        path: session.args == nil ? front?.folder ?? session.cwd ?? "" : session.filesPath,
+                                        path: session.editor?.root ?? (session.args == nil ? front?.folder ?? session.cwd ?? "" : session.filesPath),
                                         program: front?.agent, conversation: front?.conversation,
-                                        unasked: front?.unasked == true ? true : nil)
+                                        unasked: front?.unasked == true ? true : nil,
+                                        web: session.web.map { $0.url?.absoluteString ?? "" },
+                                        editor: session.editor != nil ? true : nil,
+                                        opened: session.editor.flatMap { $0.tabs.isEmpty ? nil : $0.tabs.filter { $0.hasPrefix("/") } }, // not a text with no file yet
+                                        shown: session.editor?.current)
                        })
     }
 
@@ -585,6 +639,10 @@ final class Workspace {
             let cwd: String?
             let filesPath: String
             let coreSession: Session?
+            let web: String?
+            let editor: String?
+            let opened: [String]?
+            let shown: String?
         }
         let captures: [Capture] = sessions.values.compactMap { session in
             guard session.args == nil || session.hostID != nil else { return nil }
@@ -598,7 +656,11 @@ final class Workspace {
                 isLocal: session.args == nil,
                 cwd: session.cwd,
                 filesPath: session.filesPath,
-                coreSession: session.args == nil ? session.coreSession : nil
+                coreSession: session.args == nil ? session.coreSession : nil,
+                web: session.web.map { $0.url?.absoluteString ?? "" },
+                editor: session.editor?.root,
+                opened: session.editor.flatMap { $0.tabs.isEmpty ? nil : $0.tabs },
+                shown: session.editor?.current
             )
         }
         Task.detached(priority: .utility) { [weak self] in
@@ -611,10 +673,14 @@ final class Workspace {
                     title: item.title,
                     name: item.name,
                     files: item.files,
-                    path: item.isLocal ? front?.folder ?? item.cwd ?? "" : item.filesPath,
+                    path: item.editor ?? (item.isLocal ? front?.folder ?? item.cwd ?? "" : item.filesPath),
                     program: front?.agent,
                     conversation: front?.conversation,
-                    unasked: front?.unasked == true ? true : nil
+                    unasked: front?.unasked == true ? true : nil,
+                    web: item.web,
+                    editor: item.editor != nil ? true : nil,
+                    opened: item.opened,
+                    shown: item.shown
                 )
             }
             let workspace = SavedWorkspace(layout: snapshotLayout, floating: floatingSnapshot, panes: panes)
@@ -653,6 +719,18 @@ final class Workspace {
             }
             let session = TerminalSession(title: pane.title, font: font, id: id)
             session.name = pane.name
+            if let web = pane.web {
+                session.show(WebPage(url: URL(string: web)))
+                register(session)
+                continue
+            }
+            if pane.editor == true, pane.hostID == nil {
+                session.filesPath = pane.path
+                showEditor(in: session)
+                session.editor?.reopening = (pane.opened ?? [], pane.shown) // read by `start`'s task, which runs after this
+                register(session)
+                continue
+            }
             guard let hostID = pane.hostID else {
                 register(session)
                 openLocal(session, in: pane.path.isEmpty ? nil : pane.path, typing: pane.program.flatMap {
@@ -674,6 +752,10 @@ final class Workspace {
             session.showsFiles = pane.files
             session.filesPath = pane.path
             session.args = args
+            if pane.editor == true {
+                showEditor(in: session)
+                session.editor?.reopening = (pane.opened ?? [], pane.shown)
+            }
             register(session)
             connects.append((session, args))
         }
@@ -812,6 +894,10 @@ final class Workspace {
     }
 
     func handleKey(_ event: NSEvent) -> Bool {
+        // An editor pane with the keys has a few of its own (wrap, preview, its tabs), in no menu: a menu's key is
+        // taken from every other pane too.
+        if event.window?.identifier?.rawValue == "main", event.window?.attachedSheet == nil, !(event.window?.firstResponder is NSText),
+           activeSession?.editor?.takes(event) == true { return true } // not from a field being typed in: ⌥Z is a letter there
         // Typing keeps ⇧⌘ with an arrow (select to the line's end, or the text's): the menu would open a pane instead.
         if event.modifierFlags.isSuperset(of: [.command, .shift]), let text = event.window?.firstResponder as? NSText,
            [.leftArrow, .rightArrow, .upArrow, .downArrow].contains(event.specialKey) {
@@ -823,37 +909,16 @@ final class Workspace {
 
     // MARK: - New tab, asked from the keyboard
 
-    /// What "+" asks, the host's terminal or its files, as a menu the arrows and Return answer.
-    func newTabMenu() -> NSMenu {
-        let menu = NSMenu()
-        menu.autoenablesItems = false
-        for (title, symbol, files) in [("Terminal", "terminal", false), ("Files", TerminalSession.filesSymbol, true)] {
-            let action = MenuAction { [self] in files ? showFiles(for: activeSession) : duplicate(activeSession, .tab, files: false) }
-            let item = NSMenuItem(title: title, action: #selector(MenuAction.run), keyEquivalent: "")
-            item.target = action
-            item.representedObject = action // the item keeps it: a target is not retained
-            item.image = NSImage(systemSymbolName: symbol, accessibilityDescription: nil)
-            item.isEnabled = !files || activeSession?.args != nil // This Mac has terminals only
-            menu.addItem(item)
-        }
-        return menu
-    }
-
     /// ⇧⌘+: that menu over "+"; with no tab on screen there is no host to ask about, so a local terminal.
     func askNewTab() {
         guard shown != nil, let view = NSApp.windows.first(where: { $0.identifier?.rawValue == "main" })?.contentView else {
-            return newLocalTerminal()
+            newLocalTerminal()
+            return
         }
         let menu = newTabMenu()
         let top = plusFrame.minY - menu.size.height - 4
         menu.popUp(positioning: nil, at: NSPoint(x: plusFrame.minX, y: view.isFlipped ? top : view.bounds.height - top), in: view)
     }
-}
-
-private final class MenuAction: NSObject {
-    private let action: @MainActor () -> Void
-    init(_ action: @escaping @MainActor () -> Void) { self.action = action }
-    @MainActor @objc func run() { action() }
 }
 
 /// What a launch reopens: the layout and, for each pane, what opens it again. No secret is in it: a login is read
@@ -877,6 +942,13 @@ struct SavedWorkspace: Codable {
         var conversation: String?
         /// That agent was started to ask no permission (`Front.unasked`), and is started so again.
         var unasked: Bool?
+        /// A web pane's address (WebPane.swift).
+        var web: String?
+        /// A code editor on `path` (EditorPane.swift): this Mac's, or with `hostID` its host's (`files` is true too).
+        var editor: Bool?
+        /// An editor's open files in the order of their tabs, and the one shown. Optional: a file of before has none.
+        var opened: [String]?
+        var shown: String?
     }
 
     var layout: SnapshotLayout

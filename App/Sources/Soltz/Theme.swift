@@ -15,6 +15,8 @@ enum Theme {
     /// Host rows, form labels and values, the Home footer (10.0–10.4 → 11).
     static let body = Font.system(size: 11)
     static let bodyStrong = Font.system(size: 11, weight: .semibold)
+    /// A sidebar host's name: above its sessions and projects (regular), under a title (bold).
+    static let bodyMedium = Font.system(size: 11, weight: .medium)
     /// Bar labels, segments, pane headers, bottom buttons, file rows (8.9–9.6 → 10).
     static let chrome = Font.system(size: 10, weight: .medium)
     static let chromeStrong = Font.system(size: 10, weight: .semibold)
@@ -121,28 +123,40 @@ struct DragChip: View {
     }
 }
 
-/// An agent in a session's shell (`TerminalSession.agent`), where the session's state is: in the tint while it works,
-/// quiet while it waits, and an orange question while it asks the user something. It stands still: breathing at the
-/// display's rate it cost the window server a third of a core for as long as an agent worked.
+/// An agent in a session's shell (`TerminalSession.agent`), where the session's state is. At work and asking it is a
+/// badge, its glyph in white on a disc of the tint (at work) or orange (asking the user something), so it is seen at
+/// a glance from across the window; waiting, the glyph alone, quiet. It stands still: breathing at the display's rate
+/// it cost the window server a third of a core for as long as an agent worked.
 struct AgentMark: View {
     let agent: TerminalSession.Agent
     /// Which agent it is, where that is known (`TerminalSession.program`): its own glyph is its mark then
-    /// (`AgentGlyph`), in the same colours, and the sparkle is the mark of one that is not known.
+    /// (`AgentGlyph`), and the sparkle is the mark of one that is not known.
     var program: String?
+    /// The glyph's size; a badge is this and a little room round it (`AgentMark.side`).
     var size: CGFloat = 10
     var weight: Font.Weight = .medium
 
+    /// How much room the mark takes for a glyph of `size`.
+    static func side(_ size: CGFloat) -> CGFloat { size + 5 }
+
     var body: some View {
-        Group {
-            if agent != .asking, let glyph = program.flatMap(AgentGlyph.image) {
-                Image(nsImage: glyph).resizable().frame(width: size + 1, height: size + 1)
-            } else {
-                Image(systemName: agent == .asking ? "questionmark.circle.fill" : "sparkle")
-                    .font(agent == .working ? .system(size: size, weight: weight) : nil) // at work, the size it breathed at
-                    .contentTransition(.symbolEffect(.replace))
+        let badge = agent != .waiting
+        let glyph = size * (badge ? 0.72 : 1)
+        ZStack {
+            if badge {
+                Circle().fill(agent == .asking ? AnyShapeStyle(.orange) : AnyShapeStyle(.tint))
             }
+            Group {
+                if agent != .asking, let image = program.flatMap(AgentGlyph.image) {
+                    Image(nsImage: image).resizable().frame(width: glyph + 1, height: glyph + 1)
+                } else {
+                    Image(systemName: agent == .asking ? "questionmark" : "sparkle")
+                        .font(.system(size: glyph, weight: badge ? .bold : weight))
+                }
+            }
+            .foregroundStyle(badge ? AnyShapeStyle(.white) : AnyShapeStyle(.secondary))
         }
-        .foregroundStyle(agent == .asking ? AnyShapeStyle(.orange) : agent == .working ? AnyShapeStyle(.tint) : AnyShapeStyle(.secondary))
+        .frame(width: Self.side(size), height: Self.side(size))
         // One bounce as it starts to ask, and as it stops: a mark that changed is seen to. Over in a third of a
         // second, so it is no motion for as long as a state lasts.
         .keyframeAnimator(initialValue: 1.0, trigger: Theme.motion != nil && agent == .asking) { mark, scale in

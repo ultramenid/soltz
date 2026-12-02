@@ -10,6 +10,8 @@ root="$(cd "$(dirname "$0")/.." && pwd)"
 # The terminal's library is built here, from Ghostty's source at the commit pinned in build-vt.sh (README, "What you
 # trust"): nothing is built or linked from a checkout that is not that commit, unchanged.
 bash "$root/scripts/build-vt.sh"
+# The code editor's grammars, from TreeSitterLanguages at the commit pinned in fetch-grammars.sh, checked.
+sh "$root/scripts/fetch-grammars.sh"
 
 # SOLTZ_HARNESS=1 builds the test harnesses in (--smoke, --e2e, --snapshot) and makes build/test.noindex/SoltzTest.app, with its
 # own bundle id so a test run never shares settings with the real app. The app people run has none of them.
@@ -48,6 +50,15 @@ fi
 # check off. CFBundleShortVersionString is what a release's tag (v0.2.0) is compared with.
 # The licence and the notices of what is built in travel with the app.
 cp "$root/LICENSE" "$root/NOTICE.md" "$app/Contents/Resources/"
+# The code editor's: its packages' licences, and each grammar's and its queries' (NOTICE.md, "The code editor").
+licences="$app/Contents/Resources/Licenses"
+mkdir -p "$licences"
+cp -R "$root/Packages/SoltzLanguages/Licenses" "$licences/Grammars"
+cp "$root/Packages/CodeEditSourceEditor/LICENSE.md" "$licences/CodeEditSourceEditor.md"
+cp "$root/Packages/CodeEditTextView/LICENSE.md" "$licences/CodeEditTextView.md"
+for dependency in Rearrange SwiftTreeSitter TextFormation TextStory tree-sitter swift-collections; do
+  cp "$root/App/.build/checkouts/$dependency/"LICENSE* "$licences/$dependency.txt"
+done
 
 cat >"$app/Contents/Info.plist" <<'PLIST'
 <?xml version="1.0" encoding="UTF-8"?>
@@ -71,9 +82,9 @@ cat >"$app/Contents/Info.plist" <<'PLIST'
 	<key>CFBundlePackageType</key>
 	<string>APPL</string>
 	<key>CFBundleShortVersionString</key>
-	<string>0.5.1</string>
+	<string>0.6.0</string>
 	<key>CFBundleVersion</key>
-	<string>6</string>
+	<string>7</string>
 	<key>LSApplicationCategoryType</key>
 	<string>public.app-category.developer-tools</string>
 	<key>LSMinimumSystemVersion</key>

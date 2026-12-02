@@ -61,6 +61,12 @@ enum Snapshot {
             await workspace.perform("seed") { try await workspace.move(hosts[1], toGroup: group.id) }
         }
 
+        // SOLTZ_SCROLL=1: no captures, only how each kind of pane keeps up with a scroll (`scrolls`), in half a minute.
+        if ProcessInfo.processInfo.environment["SOLTZ_SCROLL"] != nil {
+            NSApp.appearance = NSAppearance(named: .darkAqua)
+            await scrolls(workspace, window)
+            exit(0)
+        }
         // 1. Home, light and dark.
         NSApp.appearance = NSAppearance(named: .aqua)
         await save("home-light", window)
@@ -177,6 +183,14 @@ enum Snapshot {
         // Under the host, a session another device has open on it.
         workspace.live[web] = [LiveSession(sessionId: "soltz-elsewhere", clients: 1, created: UInt64(Date.now.timeIntervalSince1970) - 7200,
                                            cwd: "/srv/releases")]
+        // What a pane's agent did is a click from its header: the files it changed, the page its program serves.
+        if stands.count > 2 {
+            let app = Project(host: web, root: "/home/deploy/app")
+            (app.branch, app.changed, app.added, app.removed, app.isRepository) = ("main", 12, 2154, 251, true)
+            workspace.projects[app.id] = app
+            try? await Task.sleep(for: .milliseconds(800)) // what was asked of the pane as it got the keys has answered
+            (stands[2].projectAsked, stands[2].project, stands[2].ports) = (.now, app.root, [3000])
+        }
         await save("workspace", window, wait: 1.5)
         // What an agent's mark at work costs the window server, beside the same window standing still: twice each.
         if stands.count > 3 {
@@ -206,6 +220,14 @@ enum Snapshot {
         // Selected text: the system's selection colour, the text still in its own.
         logs?.terminal.selectAll()
         await save("selection", window)
+        // Find in its history (⌘F): the bar over the pane's corner, the newest of two matches selected.
+        if let logs {
+            workspace.showFind()
+            workspace.find("upstream", in: logs)
+            await save("find", window)
+            print("[INFO] find: \(logs.find.map { "\($0.place.current ?? 0) of \($0.place.total)" } ?? "not open")")
+            workspace.endFind(logs)
+        }
         // A click in that pane drops the selection again (sent in-process, as `stageFileDrag` does).
         for type in [NSEvent.EventType.leftMouseDown, .leftMouseUp] {
             NSEvent.mouseEvent(with: type, location: CGPoint(x: 300, y: window.frame.height - 200), modifierFlags: [],
@@ -321,6 +343,171 @@ enum Snapshot {
         for _ in 0..<3 { workspace.newLocalTerminal(.right) }
         if let last = workspace.tabs.dropLast().last { workspace.activate(last.id) }
         await save("panes-many", window, wait: 1.5)
+
+        // 6b. Web panes: a page as a dev server shows one (written here: a capture touches no network), and beside it
+        // one still blank, which is glass until an address is typed.
+        let page = workspace.newWebPane().web
+        page?.view.loadHTMLString("""
+            <html><head><title>Lakuna CMS</title><style>body{font:15px -apple-system;margin:40px;color:#222;background:#fafafa}
+            h1{font-size:28px}code{background:#eee;padding:2px 6px;border-radius:4px}</style></head>
+            <body><h1>Lakuna CMS</h1><p>Development server on <code>localhost:3000</code>.</p>
+            <p>Edit <code>src/pages/index.tsx</code> and save to reload.</p></body></html>
+            """, baseURL: URL(string: "http://localhost:3000/"))
+        workspace.newWebPane(.right)
+        await save("web", window, wait: 1.5)
+
+        // 6c. A code editor on a folder in git (made here, in the run's temporary folder): the tree with what changed
+        // marked, a Swift file changed since its commit open, then its diff against that commit.
+        let repo = dataDir.appending(path: "lakuna-cms")
+        try? fm.createDirectory(at: repo.appending(path: "Sources"), withIntermediateDirectories: true)
+        let pages = repo.appending(path: "Sources/Pages.swift")
+        try? """
+            import Foundation
+
+            /// The pages of the site, read from its API.
+            struct Pages {
+                let base: URL
+
+                func all() async throws -> [Page] {
+                    try await fetch(base.appending(path: "pages"))
+                }
+            }
+
+            """.write(to: pages, atomically: true, encoding: .utf8)
+        try? """
+            # Lakuna CMS
+
+            The site's content, edited on the server: pages are read from the API once, kept until the site says they changed, and shown **newest first**. A line as long as this one wraps at the pane's edge, in the file and in its preview.
+
+            ## Tasks
+
+            - [x] Read the pages from `base`
+            - [ ] Keep them in a [cache](Sources/PageCache.swift)
+              1. until the site says they changed
+
+            > Nothing is written to the server from here.
+
+            ```swift
+            let pages = try await Pages(base: site, cache: PageCache()).all()
+            ```
+
+            | Path | Method | Returns |
+            |------|--------|---------|
+            | `/pages` | GET | every page |
+            | `/pages/:id` | GET | ~~a draft~~ one page |
+
+            """.write(to: repo.appending(path: "README.md"), atomically: true, encoding: .utf8)
+        try? "{\n  \"name\": \"lakuna-cms\",\n  \"private\": true\n}\n".write(to: repo.appending(path: "package.json"), atomically: true, encoding: .utf8)
+        let git = repo.path(percentEncoded: false)
+        _ = await GitRunner.local.run(["init", "-q"], git)
+        _ = await GitRunner.local.run(["add", "."], git)
+        _ = await GitRunner.local.run(["-c", "user.name=Soltz", "-c", "user.email=snapshot@soltz.invalid", "commit", "-qm", "First"], git)
+        try? """
+            import Foundation
+
+            /// The pages of the site, read from its API, newest first.
+            struct Pages {
+                let base: URL
+                let cache: PageCache
+
+                func all() async throws -> [Page] {
+                    if let kept = cache.pages { return kept }
+                    let pages = try await fetch(base.appending(path: "pages"))
+                    return pages.sorted { $0.updated > $1.updated }
+                }
+            }
+
+            """.write(to: pages, atomically: true, encoding: .utf8)
+        try? "/// Pages read once, kept until the site says they changed.\nfinal class PageCache {\n    var pages: [Page]?\n}\n"
+            .write(to: repo.appending(path: "Sources/PageCache.swift"), atomically: true, encoding: .utf8)
+        // The agent that asks is over the hosts, with what it said: the sidebar's Needs You.
+        if let asking = workspace.sessions.values.first(where: { $0.agent == .asking }) { workspace.tell(of: asking, "Deploy to production? [y/N]") }
+        workspace.newEditorPane(from: nil, in: git)
+        if let editor = workspace.activeSession?.editor, await wait(until: { editor.changes != nil && !editor.listed.isEmpty }),
+           let sources = editor.rows.first(where: { $0.entry.name == "Sources" })?.entry {
+            editor.toggle(sources)
+            if await wait(until: { editor.rows.contains { $0.entry.name == "Pages.swift" } }),
+               let file = editor.rows.first(where: { $0.entry.name == "Pages.swift" })?.entry {
+                editor.open(file)
+                _ = await wait { editor.current != nil }
+            }
+            await save("editor", window, wait: 1.5)
+            // Every changed file side by side, the old text and the new, the changed words marked.
+            editor.showChanges(true)
+            _ = await wait { editor.diffs.count == editor.changes?.count }
+            await save("editor-changes", window, wait: 0.8)
+            // A comment on a line of the new text, for the agent that wrote it; the sidebar has the editor under its
+            // project by now, with its branch and how many files changed.
+            if let changed = editor.changes?.keys.first(where: { $0.hasSuffix("Pages.swift") }) {
+                editor.comment(on: changed, line: 9)
+                editor.comments[0].text = "Sort before caching, so the kept pages are in order too."
+                await save("editor-comment", window, wait: 0.8)
+                editor.comments = []
+            }
+            // A Markdown file in a tab of its own, its long line wrapped, then as it reads.
+            if let readme = editor.rows.first(where: { $0.entry.name == "README.md" })?.entry {
+                editor.open(readme, keep: true)
+                _ = await wait { editor.current == readme.path }
+                await save("editor-markdown", window, wait: 1.2)
+                editor.open[readme.path]?.previewed = true
+                await save("editor-preview", window, wait: 0.8)
+                // Two files in sight: the code beside the page that tells of it.
+                if let code = editor.changes?.keys.first(where: { $0.hasSuffix("Pages.swift") }) {
+                    editor.open(code, beside: true)
+                    _ = await wait { editor.current == code }
+                    await save("editor-split", window, wait: 1.2)
+                    // ⌘D three times on a word: each place it is, a cursor to type at.
+                    if let view = editor.open[code]?.view {
+                        var ranges = [(view.textStorage.string as NSString).range(of: "pages")]
+                        for _ in 0..<2 { ranges = EditorPage.selectingNext(in: view.textStorage.string as NSString, ranges) }
+                        view.selectionManager.setSelectedRanges(ranges)
+                        view.needsDisplay = true
+                    }
+                    // The quick open over the bar: the files named so. And a new text's tab.
+                    editor.newFile()
+                    editor.show(code)
+                    editor.beginSearch()
+                    _ = await wait(1) { false }
+                    editor.look(for: "page")
+                    await save("editor-search", window, wait: 1.0)
+                    editor.endSearch()
+                    // The Find view: each file's lines that have the text, with the lines round them.
+                    editor.beginFind()
+                    editor.find("pages")
+                    _ = await wait { !editor.finding.hits.isEmpty }
+                    editor.stepFind(1)
+                    await save("editor-find", window, wait: 1.0)
+                    editor.endFind()
+                }
+            }
+        }
+        // One language inside another: a Vue file's template, its TypeScript and its SCSS, each coloured as itself.
+        let storefront = dataDir.appending(path: "storefront")
+        try? FileManager.default.createDirectory(at: storefront, withIntermediateDirectories: true)
+        try? """
+            <template>
+              <button :class="{ active: count > 0 }" @click="count++">Clicked {{ count }} times</button>
+            </template>
+
+            <script setup lang="ts">
+            import { ref } from 'vue'
+            const count = ref<number>(0)
+            function reset(): void { count.value = 0 }
+            </script>
+
+            <style scoped lang="scss">
+            $accent: #e5c07b;
+            button { color: $accent; &.active { font-weight: 600; } }
+            </style>
+
+            """.write(to: storefront.appending(path: "Counter.vue"), atomically: true, encoding: .utf8)
+        workspace.newEditorPane(from: nil, in: storefront.path(percentEncoded: false))
+        if let editor = workspace.activeSession?.editor, await wait(until: { editor.rows.contains { $0.entry.name == "Counter.vue" } }),
+           let file = editor.rows.first(where: { $0.entry.name == "Counter.vue" })?.entry {
+            editor.open(file)
+            _ = await wait { editor.current != nil }
+            await save("editor-web", window, wait: 1.5)
+        }
 
         // 7. More tabs than fit: shells called by their folders, titles shortened, the strip fading where it scrolls.
         for folder in ["cms-lakuna", "frontend-lakuna-new", "api-lakuna", "infrastructure", "design-tokens", "docs", "mobile", "billing-service"] {
@@ -529,7 +716,7 @@ enum Snapshot {
 
     /// How the main thread kept up with a transition: each pass of its run loop in the half second after `change`. A
     /// pass longer than a frame of the display is a frame the motion did not get.
-    private static func pace(_ name: String, change: () -> Void) async {
+    private static func pace(_ name: String, over milliseconds: Int = 500, change: () -> Void) async {
         let frame = 1000 / Double(NSScreen.main?.maximumFramesPerSecond ?? 60)
         var began = CFAbsoluteTimeGetCurrent(), passes: [Double] = []
         let stages = CFRunLoopActivity.afterWaiting.rawValue | CFRunLoopActivity.beforeWaiting.rawValue
@@ -538,12 +725,154 @@ enum Snapshot {
         }
         CFRunLoopAddObserver(CFRunLoopGetMain(), observer, .commonModes)
         change()
-        try? await Task.sleep(for: .milliseconds(500))
+        try? await Task.sleep(for: .milliseconds(milliseconds))
         CFRunLoopRemoveObserver(CFRunLoopGetMain(), observer, .commonModes)
         // In the order they came, the ones that did any work: a slow start reads apart from frames that are all slow.
         let work = passes.filter { $0 >= 1 }.prefix(24).map { String(Int($0.rounded())) }.joined(separator: " ")
         print("[INFO] pace of \(name): \(passes.count { $0 > frame }) passes over a frame (\(String(format: "%.1f", frame)) ms), "
-            + "busy \(Int(passes.reduce(0, +))) of 500 ms; in order, ms: \(work)")
+            + "busy \(Int(passes.reduce(0, +))) of \(milliseconds) ms; in order, ms: \(work)")
+    }
+
+    /// What marks a scroll of `scrolling`'s making, and how late each came to the app, in ms.
+    private static let mark: Int64 = 0x50_17_2
+    private static var late: [Double] = []
+
+    /// A scroll this run made itself, which the run's block on input lets through (`AppDelegate`).
+    static func made(_ event: NSEvent) -> Bool {
+        guard event.type == .scrollWheel, event.cgEvent?.getIntegerValueField(.eventSourceUserData) == mark else { return false }
+        late.append((ProcessInfo.processInfo.systemUptime - event.timestamp) * 1000)
+        return true
+    }
+
+    /// The CPU this process has used, in ms.
+    private static var spent: Double {
+        var usage = rusage()
+        getrusage(RUSAGE_SELF, &usage)
+        return Double(usage.ru_utime.tv_sec + usage.ru_stime.tv_sec) * 1000 + Double(usage.ru_utime.tv_usec + usage.ru_stime.tv_usec) / 1000
+    }
+
+    /// How the app keeps up with two fingers scrolling the pane on screen at `across` of the panes' width, and what
+    /// it costs: two seconds of a trackpad's events at the display's rate, `step` points each, with their phases, made
+    /// on a thread of their own as the system's come whatever the app does. The main thread's passes, how late the
+    /// events came, the CPU the app used and the window server's share of a core meanwhile, and the CPU of the two
+    /// seconds after: nothing a scroll starts may go on once it is over.
+    private static func scrolling(_ name: String, _ window: NSWindow, step: Int32 = -30, across: CGFloat = 0.65, phased: Bool = true) async {
+        guard let content = window.contentView else { return }
+        let rate = window.screen?.maximumFramesPerSecond ?? 60
+        let point = CGPoint(x: Theme.sidebarWidth + (content.bounds.width - Theme.sidebarWidth) * across, y: content.bounds.height / 2)
+        let hit = content.superview?.hitTest(point).map { String(describing: type(of: $0)) } ?? "nothing"
+        // An event made here is for no window and nowhere in one; the two are told it as the window server tells them.
+        typealias Place = @convention(c) (CGEvent, CGPoint) -> Void
+        let place = dlsym(UnsafeMutableRawPointer(bitPattern: -2), "CGEventSetWindowLocation").map { unsafeBitCast($0, to: Place.self) }
+        let (number, inWindow, count) = (Int64(window.windowNumber), CGPoint(x: point.x, y: content.bounds.height - point.y), rate * 2)
+        // Unseen (the screen locked, the window covered), nothing is drawn and the numbers would be of nothing.
+        guard window.occlusionState.contains(.visible) else { return print("[FAIL] scrolling \(name): the window is not on screen") }
+        late = []
+        let before = spent
+        async let server = windowServer(over: 2)
+        await pace("scrolling \(name) (over \(hit))", over: 2300) {
+            Thread.detachNewThread {
+                let began = Date()
+                for index in 0..<count {
+                    let stamp = clock_gettime_nsec_np(CLOCK_UPTIME_RAW)
+                    DispatchQueue.main.async {
+                        guard let event = CGEvent(scrollWheelEvent2Source: nil, units: .pixel, wheelCount: 1, wheel1: step, wheel2: 0, wheel3: 0) else { return }
+                        event.timestamp = stamp
+                        event.setIntegerValueField(.scrollWheelEventIsContinuous, value: 1)
+                        if phased { event.setIntegerValueField(.scrollWheelEventScrollPhase, value: index == 0 ? 1 : index == count - 1 ? 4 : 2) }
+                        event.setIntegerValueField(.eventSourceUserData, value: mark)
+                        if let field = CGEventField(rawValue: 51) { event.setIntegerValueField(field, value: number) }
+                        place?(event, inWindow)
+                        NSEvent(cgEvent: event).map { NSApp.postEvent($0, atStart: false) }
+                    }
+                    Thread.sleep(until: began.addingTimeInterval(Double(index + 1) / Double(rate))) // by the clock: a sleep of a frame each is longer
+                }
+            }
+        }
+        let used = spent - before
+        let share = await server
+        let sorted = late.sorted()
+        try? await Task.sleep(for: .milliseconds(500)) // what the scroll left to settle has
+        let resting = spent
+        try? await Task.sleep(for: .seconds(2))
+        print("[INFO] scrolling \(name): \(late.count) of \(count) events came, late by \(String(format: "%.1f", sorted.isEmpty ? 0 : sorted[sorted.count / 2])) ms "
+            + "at the middle and \(String(format: "%.1f", sorted.last ?? 0)) at the most; \(Int(used)) ms of CPU, the window server at "
+            + "\(share.map { String(format: "%.0f", $0) } ?? "?")%; \(Int(spent - resting)) ms of CPU in the 2 s after")
+    }
+
+    /// Each kind of pane with more in it than it shows, scrolled.
+    private static func scrolls(_ workspace: Workspace, _ window: NSWindow) async {
+        let fm = FileManager.default
+        let folder = dataDir.appending(path: "scrolled")
+        try? fm.createDirectory(at: folder, withIntermediateDirectories: true)
+        func code(_ note: String) -> String {
+            "struct Steps {\n" + (1...3000).map { "    func step\($0)(_ pages: [Page]) -> [Page] { pages.filter { $0.id != \($0) && $0.updated >= .now } } // \($0 % 3 == 0 ? note : "line") \($0)" }
+                .joined(separator: "\n") + "\n}\n"
+        }
+        let steps = folder.appending(path: "Steps.swift")
+        try? code("line").write(to: steps, atomically: true, encoding: .utf8)
+        try? (1...600).map { "## Part \($0)\n\nThe pages are read **once** and kept until the site says they changed, `newest first`.\n\n- [x] read\n- [ ] keep\n" }
+            .joined(separator: "\n").write(to: folder.appending(path: "README.md"), atomically: true, encoding: .utf8)
+        for index in 1...400 { try? Data().write(to: folder.appending(path: "file-\(index).txt")) }
+        let path = folder.path(percentEncoded: false)
+        _ = await GitRunner.local.run(["init", "-q"], path)
+        _ = await GitRunner.local.run(["add", "."], path)
+        _ = await GitRunner.local.run(["-c", "user.name=Soltz", "-c", "user.email=snapshot@soltz.invalid", "commit", "-qm", "First"], path)
+        try? code("changed").write(to: steps, atomically: true, encoding: .utf8) // a line in three, changed
+        await focus(window)
+
+        let shell = workspace.newLocalTerminal(.tab)
+        _ = await wait { shell.isAttached }
+        shell.send(Data("PS1=''; clear; i=0; while [ $i -lt 4000 ]; do i=$((i+1)); printf '\\033[3%dm%05d\\033[0m deploy -> app-%d != healthy => \\033[2mretrying the upstream after its timeout, as the rest of a long line does\\033[0m\\n' $((i%7+1)) $i $i; done\n".utf8))
+        try? await Task.sleep(for: .seconds(3))
+        let drawn = shell.terminal.framesDrawn
+        await scrolling("a terminal", window, step: 30)
+        print("[INFO] scrolling a terminal: \(shell.terminal.framesDrawn - drawn) frames drawn")
+
+        workspace.newEditorPane(from: nil, in: path)
+        if let editor = workspace.activeSession?.editor, await wait(until: { editor.changes != nil && !editor.listed.isEmpty }),
+           let file = editor.rows.first(where: { $0.entry.name == "Steps.swift" })?.entry {
+            editor.open(file)
+            _ = await wait { editor.current != nil }
+            try? await Task.sleep(for: .seconds(2))
+            await scrolling("an editor", window, phased: false) // an AppKit scroll view follows a gesture by itself, off the queue
+            print("[INFO] scrolling an editor: got to \(Int(editor.open[file.path]?.view?.enclosingScrollView?.documentVisibleRect.minY ?? -1)) points down")
+            await scrolling("an editor's tree", window, across: 0.1)
+            if let readme = editor.rows.first(where: { $0.entry.name == "README.md" })?.entry {
+                editor.open(readme, keep: true)
+                _ = await wait { editor.current == readme.path }
+                editor.open[readme.path]?.previewed = true
+                try? await Task.sleep(for: .seconds(2))
+                await scrolling("a Markdown preview", window)
+            }
+            editor.showChanges(true)
+            _ = await wait(8) { editor.diffs.count == editor.changes?.count }
+            try? await Task.sleep(for: .seconds(2))
+            await scrolling("the Changes view", window)
+            editor.showChanges(false)
+            editor.beginFind()
+            editor.find("pages")
+            _ = await wait(8) { !editor.finding.hits.isEmpty }
+            try? await Task.sleep(for: .seconds(2))
+            await scrolling("the Find view", window)
+            editor.endFind()
+        }
+
+        let files = workspace.newLocalTerminal(.tab)
+        if await wait(until: { files.isAttached }) {
+            (files.filesPath, files.showsFiles) = (path, true)
+            try? await Task.sleep(for: .seconds(2))
+            await scrolling("a files pane", window, phased: false)
+        }
+
+        let page = workspace.newWebPane().web
+        page?.view.loadHTMLString("<html><body style='font:15px -apple-system'>" + (1...2000).map { "<p>Line \($0) of a long page</p>" }.joined() + "</body></html>", baseURL: nil)
+        try? await Task.sleep(for: .seconds(2))
+        await scrolling("a web pane", window)
+        print("[INFO] scrolling a web pane: got to \((try? await page?.view.evaluateJavaScript("window.scrollY")) ?? "nowhere") points down")
+        workspace.closeAll()
+        try? await Task.sleep(for: .milliseconds(300))
+        try? fm.removeItem(at: dataDir)
     }
 
     private static func write(_ name: String, _ image: CGImage) {

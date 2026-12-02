@@ -42,7 +42,7 @@ extension Workspace {
         guard let notify, sessions[session.id] === session, !(NSApp?.isActive == true && session.terminal.isFocused) else { return }
         let key = key(ofSession: session.id)
         notify(session.id, (label(of: session), key == Self.thisMac ? "" : name(of: key), body))
-        noticed.insert(session.id)
+        tell(of: session, body)
     }
 
     /// The user came to `session`'s pane, or to the app (nil: every pane with the keys): no longer counted on the
@@ -55,7 +55,10 @@ extension Workspace {
     /// What a session's agent does that the user is told of (`register`).
     func watchAgent(of session: TerminalSession) {
         session.onSeen = { [weak self, weak session] in self?.settleNotices(at: session) }
+        session.onMoved = { [weak self, weak session] in session.map { self?.refreshProject(of: $0, cooldown: .zero) } }
         session.onStopped = { [weak self, weak session] in
+            // What it changed is counted as it stops: the pane's and its project's change count.
+            session.map { self?.agentStopped(in: $0) }
             Task {
                 // A spinner that stops between two steps of the work is not its end.
                 try? await Task.sleep(for: self?.noticeSettle ?? .zero)

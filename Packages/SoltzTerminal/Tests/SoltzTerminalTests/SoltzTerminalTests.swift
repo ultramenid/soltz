@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: AGPL-3.0-only
-import Foundation
+import AppKit
 import SoltzVT
 @testable import SoltzTerminal
 import Synchronization
@@ -41,6 +41,28 @@ import Testing
     frame.eachRow(dirtyOnly: false) { _, cells in grey = grey ?? cells.first?.foreground }
     #expect(grey == 0x969696)
     #expect(model.setFont(family: nil, size: 15, lineHeight: 1))
+}
+
+/// The system going light or dark by itself, as Auto does at sunset, with the app following it: no setting changed,
+/// and the terminals take the other palette all the same.
+@MainActor @Test func theTerminalFollowsTheSystemGoingDarkOrLightByItself() async throws {
+    let app = NSApplication.shared
+    let before = app.appearance
+    defer { app.appearance = before }
+    app.appearance = NSAppearance(named: .aqua)
+    let model = model()
+    let frame = try #require(VTFrame())
+    func foreground() -> VTColor? {
+        model.view.withTerminal { _ = frame.update(from: $0) }
+        return frame.foreground
+    }
+    #expect(foreground() == 0x000000)
+    app.appearance = NSAppearance(named: .darkAqua) // what the system's own switch does to the app's effective one
+    await settled()
+    #expect(foreground() == 0xD0D0D0)
+    app.appearance = NSAppearance(named: .aqua)
+    await settled()
+    #expect(foreground() == 0x000000)
 }
 
 /// Selected text reads clearly on its selection, in both appearances: the pair is the system's, and at least WCAG's

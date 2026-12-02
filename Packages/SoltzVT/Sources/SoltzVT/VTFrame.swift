@@ -43,9 +43,15 @@ public struct VTCell: Sendable {
 public final class VTFrame {
     public enum Dirty: Sendable { case clean, partial, full }
 
-    private let raw: GhosttyRenderState
+    let raw: GhosttyRenderState
     private var rowsIn: GhosttyRenderStateRowIterator?
     private var cellsIn: GhosttyRenderStateRowCells?
+    var imagesIn: GhosttyRenderStateImageIterator?
+    /// The images on screen, in the order they are drawn (`VTImages`), and whether the list or the pixels of one of
+    /// them changed since `clean`: the library's generation of the list, as it was drawn and as it is now.
+    public internal(set) var images: [VTImage] = []
+    public internal(set) var imagesChanged = false
+    var seenImages: UInt64?, placed: UInt64 = 0
 
     public private(set) var columns = 0, rows = 0
     public private(set) var foreground = VTColor(red: 255, green: 255, blue: 255)
@@ -67,10 +73,12 @@ public final class VTFrame {
         guard ghostty_render_state_new(nil, &made) == GHOSTTY_SUCCESS, let made else { return nil }
         raw = made
         guard ghostty_render_state_row_iterator_new(nil, &rowsIn) == GHOSTTY_SUCCESS,
-              ghostty_render_state_row_cells_new(nil, &cellsIn) == GHOSTTY_SUCCESS else { return nil } // `deinit` frees
+              ghostty_render_state_row_cells_new(nil, &cellsIn) == GHOSTTY_SUCCESS,
+              ghostty_render_state_image_iterator_new(nil, &imagesIn) == GHOSTTY_SUCCESS else { return nil } // `deinit` frees
     }
 
     deinit {
+        ghostty_render_state_image_iterator_free(imagesIn)
         ghostty_render_state_row_cells_free(cellsIn)
         ghostty_render_state_row_iterator_free(rowsIn)
         ghostty_render_state_free(raw)
@@ -108,6 +116,7 @@ public final class VTFrame {
             cursor = VTCursor(column: caret.column, row: caret.row, style: style)
         }
 
+        readImages()
         var dirty = GHOSTTY_RENDER_STATE_DIRTY_FALSE
         ghostty_render_state_get(raw, GHOSTTY_RENDER_STATE_DATA_DIRTY, &dirty)
         return dirty == GHOSTTY_RENDER_STATE_DIRTY_FULL ? .full : dirty == GHOSTTY_RENDER_STATE_DIRTY_PARTIAL ? .partial : .clean
@@ -218,7 +227,10 @@ public final class VTFrame {
     }
 
     /// Everything here has been drawn: the next `update` reports only what changes after it.
-    public func clean() { ghostty_render_state_clean(raw) }
+    public func clean() {
+        ghostty_render_state_clean(raw)
+        (seenImages, imagesChanged) = (placed, false)
+    }
 
     /// How many cells a grapheme takes once the terminal has it, by the terminal's own rule: what text an input
     /// method is still composing is laid out by.

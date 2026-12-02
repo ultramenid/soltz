@@ -93,16 +93,21 @@ final class GlyphAtlas {
         registered ? CTFontCreateWithName("JetBrainsMonoNF-Regular" as CFString, size, nil) : nil
     }
 
-    init?(device: MTLDevice, fontName: String?, size: CGFloat, side: Int = 2048) {
-        // A font by its own name, or the first of a family by the family's, as a setting names it. Core Text
-        // answers a name it does not know with a font of its choosing: that is told by the family it comes back with.
+    /// The font a setting names, else the built-in one; nil when the system's own stands in.
+    static func own(_ fontName: String?, _ size: CGFloat) -> CTFont? {
         let named = fontName.flatMap { name -> CTFont? in
             if let font = NSFont(name: name, size: size) { return font as CTFont }
             let family = CTFontDescriptorCreateWithAttributes([kCTFontFamilyNameAttribute: name] as CFDictionary)
             let font = CTFontCreateWithFontDescriptor(family, size, nil)
             return (CTFontCopyFamilyName(font) as String).caseInsensitiveCompare(name) == .orderedSame ? font : nil
         }
-        let own = named ?? Self.builtIn(size)
+        return named ?? builtIn(size)
+    }
+
+    init?(device: MTLDevice, fontName: String?, size: CGFloat, side: Int = 2048) {
+        // A font by its own name, or the first of a family by the family's, as a setting names it. Core Text
+        // answers a name it does not know with a font of its choosing: that is told by the family it comes back with.
+        let own = Self.own(fontName, size)
         let plain = own ?? NSFont.monospacedSystemFont(ofSize: size, weight: .regular) as CTFont
         func with(_ traits: CTFontSymbolicTraits, _ font: CTFont) -> CTFont {
             CTFontCreateCopyWithSymbolicTraits(font, size, nil, traits, traits) ?? font
@@ -295,5 +300,14 @@ final class GlyphAtlas {
         }.map {
             Drawn(pixels: $0, width: Int(ink.width), height: Int(ink.height), origin: SIMD2(Float(shift + ink.minX), Float(-ink.maxY)), colour: colour)
         }
+    }
+}
+
+/// The terminal's font for what is to read as the terminal does and is not one: the code editor's text.
+public enum TerminalFonts {
+    /// The font a terminal of this name and size draws its plain text in: the named one, else the built-in one, else
+    /// the system's.
+    @MainActor public static func plain(named fontName: String?, size: CGFloat) -> NSFont {
+        (GlyphAtlas.own(fontName, size) ?? NSFont.monospacedSystemFont(ofSize: size, weight: .regular) as CTFont) as NSFont
     }
 }

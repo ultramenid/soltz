@@ -64,7 +64,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         inputBlock = NSEvent.addLocalMonitorForEvents(matching: [
             .leftMouseDown, .leftMouseUp, .leftMouseDragged, .rightMouseDown, .rightMouseUp, .rightMouseDragged,
             .otherMouseDown, .otherMouseUp, .otherMouseDragged, .scrollWheel, .keyDown, .keyUp, .flagsChanged,
-        ]) { _ in nil }
+        ]) { event in MainActor.assumeIsolated { Snapshot.made(event) } ? event : nil } // but a scroll the run made itself
         if Smoke.requested { Smoke.startWatchdog() } else if E2E.requested { E2E.startWatchdog() } else { Snapshot.startWatchdog() }
         // After a test run crashed, the system asks at every later launch whether to reopen its windows: a modal
         // alert, before the window, that nobody can answer here. It is dismissed as soon as it is up (the timer
@@ -183,12 +183,34 @@ struct SoltzCommands: Commands {
                     NSApp.keyWindow?.performClose(nil)
                     return
                 }
+                // In an editor ⌘W closes the file shown, and the pane once none is.
+                if let editor = workspace.activeSession?.editor {
+                    if editor.showsFind { return editor.endFind() }
+                    if editor.showsChanges { return editor.showChanges(false) }
+                    if let file = editor.current { return editor.close(file) }
+                }
                 workspace.closePane()
             }
             .keyboardShortcut(shortcuts.keyboardShortcut("close-tab"))
+            Button("Save") { workspace.activeSession?.editor?.save() }
+                .keyboardShortcut("s")
+                .disabled(workspace.activeSession?.editor?.current == nil)
             Button("Close Tab") { if let tabId = workspace.layout.activeSplitTabId { workspace.closeTab(tabId) } }
                 .keyboardShortcut("w", modifiers: [.command, .shift])
                 .disabled(!inWorkspace || workspace.layout.activeSplitTabId == nil)
+        }
+        // The system's Find is for text views, and has ⌘F too: here it is the terminal's history.
+        CommandGroup(replacing: .textEditing) {
+            let terminal = inWorkspace && workspace.activeSession.map { !$0.showsFiles && $0.web == nil && $0.editor == nil } == true
+            Button("Find…") { workspace.showFind() }
+                .keyboardShortcut("f")
+                .disabled(!terminal)
+            Button("Find Next") { workspace.findAgain(older: true) }
+                .keyboardShortcut("g")
+                .disabled(!terminal)
+            Button("Find Previous") { workspace.findAgain(older: false) }
+                .keyboardShortcut("g", modifiers: [.command, .shift])
+                .disabled(!terminal)
         }
         CommandMenu("Shell") {
             Group {
@@ -218,6 +240,9 @@ struct SoltzCommands: Commands {
                 .keyboardShortcut(shortcuts.keyboardShortcut("prev-tab"))
             Button("Show Next Tab") { workspace.selectTab(offset: 1) }
                 .keyboardShortcut(shortcuts.keyboardShortcut("next-tab"))
+            Button("Show Next Agent") { workspace.showNeeding() }
+                .keyboardShortcut("u", modifiers: [.command, .shift])
+                .disabled(workspace.noticed.isEmpty)
             Menu("Show Tab") {
                 ForEach(1...9, id: \.self) { number in
                     Button(number == 9 ? "Last Tab" : "Tab \(number)") { workspace.selectTab(number: number) }

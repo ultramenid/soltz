@@ -1,6 +1,6 @@
 # Soltz
 
-Native macOS 27+ SSH client: terminal and file transfer only. SwiftUI app in `App/`, Rust core in `core/`,
+Native macOS 27+ SSH client: terminals, file transfer, a code editor and web pages. SwiftUI app in `App/`, Rust core in `core/`,
 Swift packages in `Packages/`.
 
 ## Layout: a sidebar, panes and one strip of tabs
@@ -14,6 +14,9 @@ Swift packages in `Packages/`.
   A row has one tap gesture, and tells a second click by the event's count (`NSApp.currentEvent?.clickCount`): no
   `onTapGesture(count: 2)` beside it. A host's second click connects it if it has no tab (`Workspace.open`), a
   session's names it.
+  Its search finds a host by its own name or by what it holds (`Workspace.finds`, `HomeView.arrange`): a project's
+  name, a session's (`label(of:)`), a live one's row. Under a host found only so, only what was found shows; a host
+  or a project found by its own name shows all of its own. Nothing is closed to a search.
 - **The sidebar hides** (`Workspace.sidebarHidden`, `setSidebar`): the button before the window's title, View › Hide
   Sidebar (⌘B), or two fingers swept to the left in the window's left half, over the sidebar or the panes beside
   it, and to the right there to bring it back (`sweep`, `Theme.sidebarSweep`; a scroll monitor beside the key
@@ -26,6 +29,101 @@ Swift packages in `Packages/`.
   Download, open to edit and save back). The shell is open under a files pane too, unseen: the files use its
   connection. So a files session is not kept in a multiplexer and runs no pre or post command (`forFiles`), and its
   shell exiting by itself reconnects it instead of closing the tab.
+- **A code editor pane** (`EditorPane.swift`, `TerminalSession.editor`, `EditorPage`; "+" › Editor): a folder's files as a
+  tree beside the file open, in CodeEditSourceEditor (native, a text view of its own, tree-sitter colours, on the glass: its theme's
+  background is clear, and a clear one is drawn as none). On a host it is a files session showing the editor
+  (`duplicate(_:_:editor:)`, `showsFiles` true too): a connection of its own, SFTP for the files, reconnecting and
+  reopening as a files pane does; on this Mac it is a session with no shell. Git marks what changed since the last
+  commit in the tree (`GitRunner`: this Mac's git, never /usr/bin/git's install prompt, or the host's over
+  `Session.run`). ⌘S saves (File › Save); a file this Mac has is
+  written in place, so it keeps its mode and a link stays a link. Closing a pane or tab with unsaved files asks
+  (`letsUnsavedGo`). Binary and non-UTF-8 files are not opened: writing them back would change them.
+  - **The tree is Zed's project panel** (`EditorTreeRow`): each file's icon by its kind, in system symbols
+    (`FileIcon`: a whole name, then its ending; folders by what they are called), no chevron. A name is in its git
+    colour, Zed's One Dark and One Light (`GitChange.color`), with the letter at the row's end; a folder has the most
+    telling change under it (conflict, then a file taken out, an edit, a new one: `rank`). What git leaves out is
+    grey (`ignored`, `git ls-files --ignored --directory`), an unchanged name muted. A guide runs down each open
+    folder; the file shown is outlined in the tint. ⌥-click opens a file beside the one shown.
+  - **The editor's buttons are along its bottom** (`EditorBar`), as Zed's status bar: the files, the branch and
+    the lines changed, as the sidebar's project has them (`LineCount`; a click shows the Changes view) at the left, the file's language, Preview and Wrap at the
+    right. The header has the pane's own buttons only.
+  - **The bar's branch switches branches** (`EditorPage.askBranch`, `switchBranch`, `parseBranches`): a click lists
+    the repository's own branches in a menu at the pointer, the one checked out ticked, and another chosen is
+    checked out (`git checkout <name> --`). What is not committed comes along; where git would write over it, it
+    switches nothing and the bar says so. Then all is read again (`refresh`): an open file takes the branch's text,
+    one with edits keeps them, and the sidebar's project has the branch (`switched`). A remote's branch is not
+    listed: it is checked out in a terminal first.
+  - **Its files are tabs** (`EditorPage.tabs`, `EditorTabs`), as Zed's and VS Code's are: a file opened by one click
+    is only looked at (`passing`, its name in italics) and the next one takes its tab; typing in it or a second click
+    keeps it. A dot is edits not saved, where the pointer finds the button that closes. ⌘W closes the file shown, then
+    the pane; the tab used before shows (`used`). ⌥⌘ with an arrow goes to the tab on that side.
+  - **What is written under it is read again** (`EditorPage.refresh`, `OpenFile.disk`, `take`): when the pane gets
+    the keys, when an agent on its machine stops (`Workspace.agentStopped`) and when the app comes to the front, the
+    folders listed, git's word and each open file. A file with no edit of the user's takes the disk's text; one with
+    edits keeps them, and ⌘S then asks (Cancel, Overwrite, Reload: `asksAboutDisk`) before it writes over what
+    another hand wrote. `loading` keeps such a read from marking the file edited.
+  - **Its tabs come back at launch** (`SavedWorkspace.Pane.opened`, `shown`; `EditorPage.reopening`, read by `start`),
+    quietly: the keys stay where they were. A tab dragged along the strip takes the place of the one whose middle
+    the pointer passed (`move`, `EditorTabs.frames`): a gesture of the strip's own, not a system drag, which a
+    pane's `PaneDrop` would take.
+  - **Its text is the terminal's** (`EditorPalette.font`, `SoltzTerminalModel.plainFont`, `TerminalFonts.plain`): the
+    font Settings names or the built-in one, at the terminal's size and line height, and drawn without font smoothing
+    as the terminal draws (`LineFragmentRenderer.draw`: smoothed, the same font reads heavier). A change in Settings
+    reaches the editors open (`Workspace.font`).
+  - **A line's view is placed by the editor alone** (`LineFragmentView.init`: no constraints of its autoresizing
+    mask): with them, each line placed in a scroll changed the Auto Layout engine SwiftUI hosts the editor in, and
+    SwiftUI measured the whole editor again, every line's view with it, for each step. And the minimap, which is
+    not shown, lays out no lines (`MinimapContentView.layout`). The two were most of a scroll's 40 to 200 ms a step.
+  - **A pane's content says its own size** (`ClickObserving.sizeThatFits`: the room it is given). Unanswered,
+    SwiftUI asks Auto Layout what the whole pane would fit in each time the SwiftUI inside it changes anything,
+    which is each step of a scroll in an editor, a file list or a page: a sixth of the step's time.
+  - **A diff's line can be selected once the pointer has moved over it** (`DiffRow.touched`): SwiftUI lays out text
+    that can be selected in five times a plain one's time, and with every row's so a step of the Changes view's
+    scroll was 20 to 57 ms. A line drawn by a view of its own each (`CodeText`) was slower still there.
+  - **Files are in sight side by side** (`EditorPage.columns`, the editor's own splits): a tab's menu has Open to the
+    Side and Show Alone, ⌘\ puts the file used before beside the one shown and ⇧⌘\ shows that one alone. They share
+    the width; `current` is the one with the keys (a click in it, `attend`), and a tab shown takes its place. A file
+    is in one column at most: its text storage has one view. A file shown by the user takes the keys once its text
+    view is made (`claims`, `OpenFile.view`).
+  - **Prose wraps and code does not** (`OpenFile.wrapsItself`: Markdown and plain text), until ⌥Z or the bar's
+    button says for the pane (`EditorPage.wraps`). The editor's keys are taken in `Workspace.handleKey`
+    (`EditorPage.takes`), in no menu: a menu's key is taken from every other pane too, and ⌥Z is a letter there.
+  - **A Markdown file is shown as it reads** (⇧⌘V, the eye; `MarkdownPreview.swift`): Foundation reads it
+    (`AttributedString(markdown:)`, GitHub's tables and struck text) and `Markdown.blocks` makes its blocks of it,
+    drawn in SwiftUI on the glass: no web view. Tasks' boxes, code coloured by its fence's language, pictures of this
+    Mac and the web (a host's are not fetched); a link to a file beside it opens that file here.
+  - **The Changes view** (`EditorChanges.swift`, `FileDiff`; the count in the bar, while files are changed): every changed
+    file under its name, old text at the left and new at the right, as Zed's split diff. One `git diff -U1000000 HEAD`
+    a file gives both sides whole, so the arrows at a run's ends show more of the file (`reveal`, `FileDiff.context`,
+    `step`) with nothing asked again. Lines taken out stand beside the lines put in their place and are compared word
+    by word (`FileDiff.words`); narrower than `FileDiff.split` the two columns are one, of each change the old lines
+    then the new (`FileDiff.unified`); both sides are coloured by the editor's queries (`CodeLanguage.captures(in:)`). Rows
+    of all files are in one lazy stack: a row's id has its file in it, or the second file's rows come out blank.
+  - **Text is found in the folder's files in the Find view** (⇧⌘F, the bar's magnifier; `EditorFind`,
+    `EditorFindView`, `EditorPage.find`), in the file's place as the Changes view is, as Zed's project search: the
+    text over what was found, each file under its name with the lines that have it and two round each
+    (`git grep -n --heading --break -C2`, `EditorFind.parse`), numbered, coloured as the file is and the text marked
+    (`expression`). Aa, a whole word, a pattern; Return and ⇧Return go through the lines found, ⌘Return or a click
+    on one opens its file with the cursor there (`open(_:at:)`, `OpenFile.landing`, `land`). It is git's search, on
+    a host over the editor's connection: a folder in no repository has none, and a host's answer over 256 KB is
+    none. What was found stays while the file is back in sight. ⌘F in a file is the text view's own find.
+    Its lines, and the names here and in the quick open, are drawn as the terminal draws (`CodeText`: its font, its
+    line height, no font smoothing; SwiftUI's `Text` is always smoothed, and reads heavier).
+  - **A file is opened by its name** (⌘P, the bar's second button; `EditorSearch`, `EditorSearchField`,
+    `EditorSearchResults`): typed in the bar, the files git lists (`ls-files`, what it leaves out left out) in a
+    card over it, the nearest name first (`matching`).
+  - **⌘D selects the next place the selected text is** (`EditorPage.selectingNext`): a cursor takes its word first,
+    each press one more cursor to type at. Only with the keys in the text; from any other pane ⌘D splits.
+  - **A new file is a text with no file yet** (`newFile`, `OpenFile.untitled`: its path is a name only; the "+"
+    after the tabs, ⌥ for a file by name): plain, in a tab, never written to `workspace.json`. ⌘S asks its name in
+    the bar (`naming`, `EditorNameField`, `saveNew`): a new file of the folder, its parts plain names (`isNewName`),
+    made only where nothing is (`stat`, `createFile`), then saved as any file is.
+  `editor.png`, `editor-changes.png`, `editor-markdown.png`, `editor-preview.png`, `editor-search.png` and
+  `editor-find.png` are the captures.
+- **A web pane** (`WebPane.swift`, `TerminalSession.web`, `WebPage`; "+" › Web on This Mac): Safari's engine in a pane,
+  an address field that takes an address or words to search. It reopens at its address. Closing it stops the page
+  (`WebPage.close`: sound at once, unloaded after the fade), and it is not dimmed without the keys: an opaque page
+  faded lets the glass through. Pages animate at WebKit's 60 fps; nothing can raise that from outside.
 - **A session live on a host but not open here is listed under it, dimmed** (`Workspace.liveRows(of:)`, `LiveRow`,
   `liveRow`): another device's, or one this Mac left running. The host itself is asked (`Session.liveSessions`:
   tmux's own list, else GNU screen's) over a connected session of it, after a connect, after a close and when the
@@ -67,11 +165,23 @@ Swift packages in `Packages/`.
 - **Panes split the same way share the length equally** (`PaneNode.splitting`; dividers of other runs stay where
   they were put), and no split leaves a pane under `Theme.paneLeast`: the new pane opens in a tab of its own
   instead (`Workspace.place`). Under `Theme.paneNarrow` a pane's header keeps Maximize, Float and Close only.
+- **Files and folders from Finder** (`Workspace.openDropped`, `FileDrop`, `PaneDrop`): a folder is an editor on it, files
+  an editor on their folder with them open. On the strip or the empty panel that is a new tab; in the outer sixth of
+  a pane, a new pane on that side (lit as a host's drag is). In the rest of a pane they are the pane's own: a
+  terminal types their paths, a files pane uploads them, a local editor opens the files (a folder still goes beside
+  it), and a page takes none. `PaneDrop` is offered them first and hands them on to the view under it
+  (`Catcher.under`, `hand`), as AppKit would: never `draggingEnded` to a view that lacks it (NSView has none, and
+  the drag then never ends), and a view that does not follow a drag keeps what it said as it entered. On the
+  sidebar they are a project of This Mac (`addProjects`, as Add Project… keeps one; a file stands for its folder).
 - **A drag held over a tab brings that tab on screen** (`Theme.springLoad`), so the drop can go on to one of its panes.
 - **From the keyboard**: ⇧⌘ with an arrow opens a new pane on that side of the active one (the Shell menu; ⌘D and
   ⇧⌘D stay for right and below), and ⇧⌘+ asks what "+" asks (`Workspace.askNewTab`: an AppKit menu over "+", as a
   SwiftUI `Menu` cannot be opened by code). A text field keeps ⇧⌘ with an arrow for its selection (`handleKey`).
   ⌘1 to ⌘8 show that tab of the strip, ⌘9 the last (`Workspace.selectTab(number:)`, Window › Show Tab).
+- **Find in a terminal's history** (⌘F, Edit › Find, in place of the system's): a glass capsule over the pane's top
+  right (`FindBar`, `TerminalSession.find`). It finds as typed, newest first, through the scrollback and the screen
+  (libghostty-vt's own search, `VTSearch`); Return and ⌘G go on up, ⇧Return and ⇧⌘G back down, Escape closes. The
+  match is the terminal's selection, so it is seen and copied as one. `find.png` is the capture.
 - **When a drag does nothing, read what it did**: `log show --last 10m --predicate 'subsystem == "app.soltz"'`
   (`Workspace.drags`: kinds and outcomes, no names).
 - **A new pane or tab opens in the folder of the one it was opened from**: an SSH session by `initialCwd`, a local
@@ -96,6 +206,47 @@ Swift packages in `Packages/`.
   clicked, or when it closes.
   A shell's bell with no agent in it (no mark, none in front) is none. No test run asks to notify
   (`Workspace.notify` is nil there, and a test's own).
+- **What a new pane or tab is to be is asked one way everywhere** (`NewPane.swift`, `Workspace.newChoices`,
+  `NewItems`): the strip's "+" (a tab), a pane's two split buttons (a pane at its right, or below), a host's and a
+  project's "+" in the sidebar, and ⇧⌘+ (`newTabMenu`, the same choices as an AppKit menu). The answer is a kind, in
+  the place asked from, that machine and that folder: on This Mac a terminal, an editor, a page (no agent: one
+  is typed in a terminal); on a host its terminal, an editor and its files, over a session it has connected. Asked
+  from an editor pane, the editor's place has New File and Open File… (`inEditor`): a file in that editor, not one
+  more editor on its folder. ⌘D and ⇧⌘ with
+  an arrow ask nothing: another like the pane with the keys. A new way to open something is a `NewChoice`, not a
+  menu of its own.
+- **A host's file opens in the editor from its files pane** (Edit With › Soltz Editor, `Workspace.edit(_:from:)`): in an
+  editor of that host open on a folder it is in, else a new one beside the pane on the pane's folder, which opens it
+  once connected (`duplicate(…, opening:)`, `EditorPage.reopening`).
+- **A host's tabs are grouped by project** (`Projects.swift`, `Project`, `ProjectRowView`, `HomeView.arrange`): a
+  project is a git repository's folder on a machine, This Mac or a host, and under its host it is a folder of the
+  tabs in it, with its branch and the lines changed at its right, as Zed counts them (`git diff --numstat HEAD`, `parseLines`; files where only new files changed); tabs in no repository follow, as before. It is
+  found by asking git where each pane is (`Workspace.refreshProject`: an editor's folder, a local shell's process in
+  front, else the shell's own word; `TerminalSession.project`), when a pane gets the keys, when its shell moves, when
+  its agent stops and when the app comes to the front, not twice in five seconds. One kept by hand stays with no tab
+  in it (its menu's Keep in Sidebar, and Remove from Sidebar; This Mac's menu has Add Project…; `Workspace.pinned`, in UserDefaults as the
+  closed rows are). One kept by hand may be a folder in no repository (`isRepository` false, a folder's icon, no
+  branch or count): a pane in no repository is in the kept folder it is in (`keptFolder`). A project's menu is the work there: a terminal, an editor, its changes, a page on a port.
+  No worktrees are made: an agent that wants one makes its own, and it shows as a project of its own. A terminal
+  opened in a host's project starts in its folder (`openTerminal`, `duplicate(in:)`, `connect(to:in:)`).
+  - **What an agent changed is a click away** (`Workspace.review`): Review Changes in its project's menu opens the Changes view of an editor on that project beside it (one open
+    already is shown). The editor remembers whose changes they are (`EditorPage.reviewed`).
+  - **Comments go back to the agent** (`ReviewComment`, `EditorPage.comment`, `sendComments`, `Workspace.tell`): a
+    click on a new line's number in the Changes view begins a comment under it; Send to Agent types them all, each by
+    file and line, into the agent's terminal as one bracketed paste with no Return, control characters left out. With
+    no agent's pane in the project they are kept and the bar says so. `editor-comment.png` is the capture.
+  - **A dev server is a page beside its pane** (`TerminalSession.ports`, `Workspace.ports(onTTY:)`, `preview`): the
+    TCP ports the processes of a local pane's terminal listen on (`ps -t`, `lsof`), asked with the project; a globe and `:3000`
+    in the pane's header (nothing else of the project is there), and Open Preview in the project's menu, open a web pane on it at the pane's right. This
+    Mac only: a host's port is not reachable without a forward. A port the system gave out itself (49152 and up,
+    `parsePorts`) is none: an agent listens on one for its own tools. A number in the header is `Text(verbatim:)`:
+    in a key of words it is grouped as the region writes thousands, and a port read `:53.750`.
+- **The agents that need the user are listed over the hosts** (`Workspace.needing`, `told`, `NeedsYou` in
+  `HomeView`): the tree is in the order of places, this is in the order of who waits. It is the panes of
+  `noticed`, one asking before one that stopped, the longest waiting first, each with what its agent said; a click
+  shows the pane, and Window › Show Next Agent (⇧⌘U, `showNeeding`) the first of them. A pane leaves it as it leaves
+  the Dock's count. Not there in a test run unless the test notifies (`notify`), nor for an agent in a live session
+  that is not open here.
 - **A session has the name the user gives it** (`TerminalSession.name`, `Workspace.rename`, `label(of:)`): a double
   click on its sidebar row, or Rename in the row's menu, turns the title into a field (`Workspace.renaming`). The
   name is this Mac's (`workspace.json`), shown on the row, the tab and the pane; a blank one gives the session back
@@ -215,6 +366,23 @@ The same run prints how each motion kept its pace (`[INFO] pace of …`, `pace(.
 thread's passes in the half second after the change, in order, in ms. One longer than a frame of the display (8.3 ms
 at 120 Hz) is a frame the motion did not get: a run of them is a stutter, a long first one a late start.
 
+How each kind of pane keeps up with a scroll, and what it costs, is a run of its own, a minute, no captures
+(`scrolls`, `scrolling` in `Snapshot.swift`):
+
+```sh
+SOLTZ_SCROLL=1 build/test.noindex/SoltzTest.app/Contents/MacOS/Soltz --snapshot "$PWD/build/snapshots"
+```
+
+Two seconds of scroll events at the display's rate into a terminal with history, an editor on a file of 3000 lines,
+its tree, a Markdown preview, the Changes view, the Find view, a files pane and a page. For each: the main thread's
+passes, how many of the events came in time and how late, the CPU the app used and the window server's share of a
+core meanwhile, and the CPU of the two seconds after, which is next to none: nothing a scroll starts goes on once it
+is over. The events have a trackpad's phases, but for the editor's text and the file list: an AppKit scroll view
+follows a gesture by itself, off the queue, and takes only events without. A pass is under a frame and the events
+all come, late by a few ms; a terminal's pass is two frames (it waits for its drawable). Passes of 20 ms and more,
+and events left over, are a scroll that lags. Every other window's work is in the window server's number, and the
+passes vary with it: run it twice.
+
 And what the window costs the window server (`[INFO] window server, % of a core`, `windowServer(over:)`): standing
 still, and with an agent's mark at work, twice each. What a window costs to put on screen is spent there, not in the
 app: a mark that faded at the display's rate took a third of a core for as long as an agent worked (the system's
@@ -240,6 +408,31 @@ No Xcode here (Command Line Tools only): `swift test` in `App/` needs
 Tests never touch real data: not `~/Library/Application Support/Soltz`, the login keychain, `~/.ssh`, or any host
 other than 127.0.0.1.
 
+## The code editor
+
+**Its languages** (`Packages/SoltzLanguages`): CodeEditSourceEditor and CodeEditTextView are carried
+in `Packages/` (MIT; NOTICE.md lists what was changed: Command Line Tools cannot run their SwiftLint plugin or
+SwiftUI's macros). Their languages package, CodeEditLanguages, has no licence, so `SoltzLanguages` answers in its
+place, written here: 46 grammars and their highlight queries from TreeSitterLanguages (MIT) at one commit, and 15
+more each from its own repository at one commit and checksum (`outside` in the script; `owner/repo:folder` for one of
+a repository's several, tree-sitter-php's `php_only`), fetched and checked by `scripts/fetch-grammars.sh`
+(`bundle-app.sh` runs it; so must whoever builds `App/` in a new clone), not depended on as a package (its Runestone
+and tree-sitter both have a target `TreeSitter`). A language is added in both lists, the script's and
+`Package.swift`'s. Grammars are most of the app's size: SQL's alone is 11 MB; C#'s, Kotlin's, Objective-C's, OCaml's
+and Perl's some 5 each. Of the archive only Fish (Unlicense) and the grammars only ever injected (Comment, JSDoc,
+Regex, MarkdownInline) are left out. Neovim's `#lua-match?` is rewritten to `#match?`: SwiftTreeSitter lets every
+match through a rule it does not know. A file with no grammar here is coloured as the closest one
+(`CodeLanguage.detect`): `.env` and ignore files as shell, Less as SCSS, Jinja and Nunjucks as Twig.
+- **One language inside another is coloured as itself** (`Sources/SoltzLanguages/Injections/`, written here, not
+  fetched: the archive's are in the old form, `@javascript`, which SwiftTreeSitter does not read): a page's script
+  and style by its `lang` or `type` (HTML, Vue, Svelte, Astro, Blade), Vue's `{{ }}` and directives, Svelte's and
+  Astro's braces, Blade's `{{ }}` and `@php` (`phponly`, PHP with no `<?php`), the page round PHP, Twig, EJS, ERB and
+  Liquid, a Markdown fence's language, and JavaScript's tagged templates (`` css`…` ``). They go in the language's own
+  query (`TreeSitterModel.query`, falling back to the highlights alone if they do not compile), which is how
+  CodeEditSourceEditor reads them (`additionalHighlights`). Its injection search resolves the query's predicates
+  (`TreeSitterState.injectedLanguagesFrom`): unresolved, every rule matched and a script was each language at once.
+  A name is found as people write it (`CodeLanguage.named`: `ts`, `shell`). `editor-web.png` is the capture.
+
 ## The terminal engine
 
 The terminal is built the way Rex's is: Ghostty's terminal-state library alone, `libghostty-vt` (parser, grid,
@@ -263,11 +456,18 @@ wrapper drew a frame twice for each title an agent set.
   program wrote, recorded with `script`; `--behind` to measure it without taking the keys; `--for 10` quits after ten
   seconds and prints the frames presented and skipped, and the bands presented).
 - **The view draws on output, with no display link** (`TerminalSurface.owe`): at once, or after what is left of the
-  least time between frames since the last (`least`): a sixtieth of a second for a second after the user typed,
-  scrolled or selected in a pane with the keys (`attend`), the display's rate while scrolling, a twentieth otherwise:
-  an agent printing on its own is drawn twenty times a second at most. A key typed while a frame waits at a
-  twentieth brings it forward, so its echo is not held back. A display link that ran only for the frames owed still
-  woke the process nine times for each. Nothing is drawn for a pane not shown (`isShown`), a window covered, or a
+  least time between frames since the last (`least`): the display's rate (120 Hz on ProMotion) for a second after
+  the user typed, scrolled or selected in a pane with the keys (`attend`), while scrolling, and while a picture
+  plays (an image changed, `brisk`); a twentieth otherwise: an agent printing on its own is drawn twenty times a
+  second at most. A key typed while a frame waits at a twentieth brings it forward, so its echo is not held back.
+  Frames come only with output, so the display's rate costs nothing while nothing is printed. A display link that ran only for the frames owed still
+  woke the process nine times for each. The wheel's events of one pass of the run loop are one frame (`oweOnce`): a
+  frame waits for its drawable on the main thread, two refreshes of a 120 Hz display, and with a frame drawn for each
+  event a second of scrolling ended a third of a second behind the fingers. A scroll is drawn at 60 frames a second
+  on such a display, and that is the window server's: it takes some 12 ms to put a frame of this window on its glass,
+  whether the terminal is in bands or one layer, with two buffers or three, with a display link asking for 120 or
+  none. Presented out of step with the display (`displaySyncEnabled` off) it is 85, and the window server's share
+  goes from 40% of a core to 55 for as long as the fingers move: not taken. Nothing is drawn for a pane not shown (`isShown`), a window covered, or a
   program in the middle of a frame of its own (synchronized output, waited on for a second); the cursor blinks from a
   timer, where the keys are.
 - **Only what changed is presented** (`TerminalRenderer.prepare`, `TerminalSurface.draw`, `bands`): an agent writes its
@@ -330,7 +530,18 @@ wrapper drew a frame twice for each title an agent set.
   same for either window with that spinner in it: 2 hidden and 10 shown for Rex, 1 and 9 for Soltz. With a
   Claude Code agent running a command in the pane, the window server is at 2 hidden and 15 shown for Rex, 2 and 8
   for Soltz, and the apps themselves at some 32 ms a second (Rex and its server) and 12 (Soltz).
-- **Not there, that the engine before it had**: images (kitty graphics), a click on a URL that is plain text (only a
+- **Images** (the kitty graphics protocol, what terminal-browser draws its pages with): the library keeps them (320 MB,
+  Ghostty's default, `keepImages`) and places them (`VTFrame.images`, read only when the library's generation of the
+  list changes); the renderer keeps a texture per image on screen by its generation (`needsPixels`, `upload`, its
+  pixels read with the terminal held) and draws them in the library's order (under the backgrounds, between them and
+  the text, over it). A local shell's programs may send them in shared memory (`allowSharedMemoryImages`,
+  `Workspace.openLocal`), a host's never: it would be naming this Mac's. terminal-browser on an animated page in the
+  demo: some 110 frames a second sent, 100 drawn, 14% of a core. PNG (`kitten icat`) is decoded by the system's ImageIO
+  into the library's memory (`pngDecoder`, set once for the process before the first terminal); kitty animations play
+  from the frame drawn (`playImages`), which asks for one more frame when the next is due and none while nothing plays.
+  Its `--split`, and an agent's `open`, need a Soltz adapter on terminal-browser's side; typed in a pane it
+  opens there. `SoltzRenderDemo --shot … --bytes … --grid 100x36` draws recorded output, images too.
+- **Not there, that the engine before it had**: a click on a URL that is plain text (only a
   link a program marks, OSC 8), Ghostty's own key bindings (⌘K and the like), a drag that scrolls on past the edge,
   Braille and Powerline shapes drawn to the cell.
 
@@ -379,6 +590,28 @@ with the switch off touches nothing. Never a test run (`AgentSetupTests` use a h
 
 Check a change with `sh scripts/e2e.sh` (its Agents step sends a tool call through `nc -U` to the throwaway sshd).
 
+**terminal-browser opens panes** (`PaneControl.swift`): the app answers terminal-browser's own terminal socket protocol
+(its README, "Implementing the API in your terminal"; what the client checks of each answer is `RESULTS` in its
+`shared/src/terminal-socket.ts`, copied into `PaneControlTests`) on `terminal-browser.sock` in the data folder, for as
+long as it runs: one request a connection, `{id, method, params, caller}` in, `{id, result}` or `{id, error: {message}}`
+out, then it hangs up. Every local shell is told of it in `TERMINAL_BROWSER_TERMINAL_SOCKET`, set once at launch, and
+it is always answered: given a socket nothing answers, terminal-browser does not open at all, even in its own pane.
+A socket that cannot be made (a data folder deeper than a socket's 104 bytes allow, as a harness run's temporary one
+is) takes the variable back, and says so only to a user who turned the switch on: an alert at every launch kept the
+snapshot harness from finding its window.
+While Settings' "Let Programs Open Panes" is off (`SettingsKey.paneControl`, the default; `Workspace.panesAllowed`),
+`hello` names no method, so terminal-browser opens in its own pane and splits none, and every other method is
+refused. On, it names them all: `getCurrentPane` (by the tty, else by the caller's ancestors' ttys), `split` (a new
+local shell beside the pane, in the caller's folder, typed `exec` and the command quoted, so the pane closes with it;
+`size` is its share of the two), `listPanes` (tty and the command in front), `neighbor`, `sendText` (lines as one
+bracketed paste, as terminal-browser's own terminals send them), `pasteKey` (0x16) and `focusPane`. Only local terminal
+panes in a tab are listed or acted on: never a host's session, a files pane or a floating one. Its listener is the
+agents' (`LineServer`). Every launch also sets `TERM_PROGRAM=soltz` and `TERM_PROGRAM_VERSION`, and takes away what
+another terminal Soltz was started from left there (`foreignTerminal`: `TMUX`, `REX_BLOCK` and the like), so a program
+here does not drive that one. A pane's tty is its process in front's (`TerminalSession.tty`). tmux started in a pane
+has the socket too, and terminal-browser in it finds no pane of its own (tmux's pty is no pane's): it opens in place,
+and its `--split` says it cannot tell which pane it is in.
+
 ## Updates
 
 `Updates.swift` asks GitHub for the newest release of the repository named in Info.plist's `SoltzUpdateRepo`
@@ -408,11 +641,25 @@ These came out of a security audit; keep them when changing the code they cover.
   none in `TerminalSession.args` (`currentArgs` reads them again). A key login never carries the password too.
   Nothing secret goes to logs, UserDefaults, or is typed into a remote shell.
 - **Clipboard**: a terminal program asks before writing it; reading it is refused (`SoltzTerminalModel.confirm`).
+- **Editor**: what is typed to a host's shell for git is each word single-quoted (`GitRunner.quoted`), a file name
+  from the host one word whatever is in it. Nothing is written that was not read whole as UTF-8 text. A folder's own
+  git config runs nothing: every call takes no lock, runs no file system monitor or hook and goes into no submodule
+  (`GitRunner.safe`), a diff runs no external diff or textconv, and a repository whose own config names a filter is
+  not asked at all (`GitRunner.namesFilter`: by `--show-scope`, so Git LFS's in the user's own config still works).
+  A branch is checked out by the same rules (`switchBranch`: no hook, and none at all where a filter is named), and
+  only by a name git itself listed, never one with a dash first.
+- **Web**: a page loads the web's schemes only; of the rest, only mailto: is handed on, and only for a link the user
+  clicked in the page itself (`WebPage.webView(_:decidePolicyFor:)`): a script or a frame launches no app.
 - **Test harnesses** (`--smoke`, `--e2e`, `--snapshot`) are never in `build/Soltz.app`.
 - **Channels**: every channel a server tries to open that was not asked for is refused (`refuse` in `client.rs`).
 - **Agents**: off unless the user turns it on, and turning it on is what puts it in the agents' settings, its own
   entry only (`AgentSetup`); off takes it out. A Unix socket of mode 600, never a TCP port (a web page reaches
   those). An agent's command goes only to a host with a session connected now: the server opens no connection,
   answers no host-key question and reads nothing from the vault. No command or output of it is logged.
+- **Panes**: off unless the user turns it on (the socket then answers only `hello`, with no method). A Unix socket of mode 600 before it listens, a peer of another user hung
+  up on (`getpeereid`, which is why `LineServer` is plain sockets and not Network's), never a TCP port. A program
+  reaches local terminal panes only: a host's session (one with `args` or a saved host, connecting or not), a files
+  pane and a floating one are "no such pane". A command split into a pane has no NUL or line's end, each word
+  single-quoted.
 - **Build**: hardened runtime, `--locked` cargo builds, the terminal's library built from Ghostty's source at one
   commit (`ghostty_commit` in `scripts/build-vt.sh`, which builds from nothing else and from no changed checkout).

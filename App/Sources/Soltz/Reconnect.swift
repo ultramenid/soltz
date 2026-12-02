@@ -274,6 +274,7 @@ extension Workspace {
                 self?.wakeAllBackoffs()
                 self?.settleNotices()
                 self?.refreshLive(ifStale: .seconds(10)) // sitting down at this Mac: what the other one left open
+                self?.refreshProjects() // and what the agents changed meanwhile
             }
         }
         notificationObservers = [resignObserver, terminateObserver, activeObserver]

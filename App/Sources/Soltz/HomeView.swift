@@ -13,13 +13,19 @@ struct HomeRow: Identifiable, Equatable {
     let name: String
     let detail: String
     var host: Connection?
+
+    /// Whether a search finds the host itself: by its name, its address or its user.
+    func matches(_ query: String) -> Bool {
+        [name, detail, host?.username ?? ""].contains { $0.localizedStandardContains(query) }
+    }
 }
 
 extension Workspace {
     /// The sidebar's host rows by group (a host folder of the vault): hosts in no group and This Mac first, then each group's hosts
     /// under its name (its path, for a folder inside another). Only SSH hosts are listed, the one type Soltz connects
     /// to; a session whose host is gone keeps a row while it lives. An empty group shows too, so a new one can be
-    /// seen and filled, but not in a search: there only what was found shows.
+    /// seen and filled, but not in a search: there only what was found shows, a host for itself or for what it holds
+    /// (`finds`).
     func homeGroups(matching query: String = "") -> [(folder: Folder?, title: String?, rows: [HomeRow])] {
         let byID = Dictionary(folders.map { ($0.id, $0) }, uniquingKeysWith: { first, _ in first })
         func path(_ id: String?) -> String? {
@@ -30,9 +36,7 @@ extension Workspace {
             }
             return names.isEmpty ? nil : names.joined(separator: " / ")
         }
-        func matches(_ row: HomeRow) -> Bool {
-            query.isEmpty || [row.name, row.detail, row.host?.username ?? ""].contains { $0.localizedStandardContains(query) }
-        }
+        func matches(_ row: HomeRow) -> Bool { query.isEmpty || row.matches(query) || finds(query, under: row.id) }
         let hosts = connections.filter { $0.connectionType == .ssh }.map { host in
             let name = host.name.flatMap { $0.isEmpty ? nil : $0 }
             let address = host.port == 22 || host.port == 0 ? host.host : "\(host.host):\(host.port)"
@@ -62,6 +66,14 @@ extension Workspace {
                 return (folder: group.folder, title: group.title, rows: named ? group.rows : group.rows.filter(matches))
             }
             .filter { !$0.rows.isEmpty || ($0.folder != nil && query.isEmpty) }
+    }
+
+    /// Whether a search finds something a host row holds: a project by its name, a session by the name it shows
+    /// (`label(of:)`), one live on the host by its row's title.
+    func finds(_ query: String, under row: String) -> Bool {
+        projects(of: row).contains { $0.name.localizedStandardContains(query) }
+            || sessions.values.contains { key(ofSession: $0.id) == row && label(of: $0).localizedStandardContains(query) }
+            || liveRows(of: row).contains { $0.title.localizedStandardContains(query) }
     }
 
     /// Files `host` in a group, or in none.
@@ -254,9 +266,10 @@ struct HomeView: View {
         let ids = rows.flatMap { row -> [String] in
             let entry = byHost[row.id]
             let empty = entry?.sessions.isEmpty ?? true
+            let placed = arrange(entry?.rows ?? [], under: row)
+            let seen = placed.projects.flatMap { closed.contains(Self.rowID($0.project)) ? [] : $0.rows } + placed.loose
             return [row.id] + (closed.contains(row.id) || empty ? []
-                : (entry?.rows.map { Self.shown(of: $0, selection: selection).id } ?? [])
-                    + workspace.liveRows(of: row.id).map(\.id))
+                : seen.map { Self.shown(of: $0, selection: selection).id } + placed.live.map(\.id))
         }
         let active = workspace.shown == nil ? nil : workspace.activeSession?.id
         VStack(alignment: .leading, spacing: 0) {
@@ -264,12 +277,13 @@ struct HomeView: View {
             search(ids)
             ScrollView {
                 VStack(alignment: .leading, spacing: 0) {
+                    if query.isEmpty { NeedsYou() }
                     // A group is its folder (nil: the hosts in none), so rows keep their place while a search narrows.
                     ForEach(groups, id: \.folder?.id) { group in
                         section(group.folder, group.title, group.rows, closed, byHost)
                     }
                     if rows.isEmpty, !query.isEmpty {
-                        Text("No hosts match “\(query)”").font(Theme.body).foregroundStyle(.secondary)
+                        Text("Nothing matches “\(query)”").font(Theme.body).foregroundStyle(.secondary)
                             .padding(.horizontal, Theme.cardInset - Theme.rowInset).frame(height: Theme.rowHeight)
                             .transition(.opacity)
                     }
@@ -279,8 +293,17 @@ struct HomeView: View {
                 .animation(Theme.motion, value: closedRows) // the rows follow a folder opening or closing
                 .animation(Theme.motion, value: ids) // and what a search finds, hosts loading, added, deleted, sessions opening
                 .animation(Theme.motion, value: workspace.dropTarget)
+                .animation(Theme.motion, value: workspace.needing.map(\.id))
             }
             .scrollBounceBehavior(.basedOnSize)
+            // A folder from Finder is a project of This Mac, kept here (`addProjects`), as Add Project… keeps one.
+            .overlay {
+                FileDrop { over in
+                    if over, workspace.dropTarget != Self.fileZone { workspace.dropTarget = Self.fileZone }
+                    else if !over, workspace.dropTarget == Self.fileZone { workspace.dropTarget = nil }
+                } onDrop: { workspace.addProjects($0) }
+            }
+            .dropOutline(workspace.dropTarget == Self.fileZone, radius: Theme.rowPill / 2 - 4)
             HomeFooterView()
         }
         .frame(width: Theme.sidebarWidth)
@@ -339,7 +362,7 @@ struct HomeView: View {
     private func search(_ ids: [String]) -> some View {
         HStack(spacing: 6) {
             Image(systemName: "magnifyingglass").foregroundStyle(.secondary).accessibilityHidden(true)
-            TextField("Search", text: $query, prompt: Text("Search hosts"))
+            TextField("Search", text: $query, prompt: Text("Hosts, projects, sessions"))
                 .textFieldStyle(.plain)
                 .focused($focused)
                 .onKeyPress(.downArrow) { move(1, in: ids) }
@@ -409,16 +432,38 @@ struct HomeView: View {
                                     onRegroup: { if let connection = host.host { regroup(connection, $0) } },
                                     onDelete: { pendingDelete = $0 })
                             .transition(.opacity)
-                        if !hostClosed, !sessions.isEmpty {
+                        let placed = arrange(entry?.rows ?? [], under: host)
+                        if !hostClosed, !sessions.isEmpty || !placed.projects.isEmpty {
                             VStack(spacing: 0) {
-                                ForEach(entry?.rows ?? []) { item in
+                                // The host's tabs by the project they are in, each project a folder of its tabs;
+                                // then the tabs in none.
+                                ForEach(placed.projects, id: \.project.id) { group in
+                                    let folded = closed.contains(Self.rowID(group.project))
+                                    ProjectRowView(project: group.project, level: level + 1, closed: folded, empty: group.rows.isEmpty,
+                                                   pill: pill, onToggle: { toggle(Self.rowID(group.project)) })
+                                        .transition(.opacity)
+                                    if !folded, !group.rows.isEmpty {
+                                        VStack(spacing: 0) {
+                                            ForEach(group.rows) { item in
+                                                let shownSession = Self.shown(of: item, selection: selection)
+                                                SessionRowView(item: item, shown: shownSession, level: level + 2,
+                                                               selected: selection == shownSession.id, pill: pill,
+                                                               onSelect: { selection = $0 })
+                                                    .transition(.opacity)
+                                            }
+                                        }
+                                        .background(alignment: .leading) { HomeLayout.guide(level: level + 1) }
+                                        .transition(.opacity)
+                                    }
+                                }
+                                ForEach(placed.loose) { item in
                                     let shownSession = Self.shown(of: item, selection: selection)
                                     SessionRowView(item: item, shown: shownSession, level: level + 1,
                                                    selected: selection == shownSession.id, pill: pill,
                                                    onSelect: { selection = $0 })
                                         .transition(.opacity)
                                 }
-                                ForEach(workspace.liveRows(of: host.id)) { live in
+                                ForEach(placed.live) { live in
                                     LiveRowView(row: live, level: level + 1, selected: selection == live.id, pill: pill)
                                         .transition(.opacity)
                                 }
@@ -452,6 +497,42 @@ struct HomeView: View {
         var ids = Set(closedRows.split(separator: ",").map(String.init))
         if !ids.insert(id).inserted { ids.remove(id) }
         closedRows = ids.sorted().joined(separator: ",")
+    }
+
+    /// A host's rows by project: each project of the host with the tabs in it (a tab of several panes is in its first
+    /// pane's that has one), one kept by hand with none, the tabs in no project, and the sessions live on the host.
+    /// In a search, of a host not found by its own name only what was found: a project found by its name with all
+    /// its tabs, else a tab's sessions found by theirs.
+    private func arrange(_ rows: [SessionRowItem], under row: HomeRow)
+        -> (projects: [(project: Project, rows: [SessionRowItem])], loose: [SessionRowItem], live: [LiveRow]) {
+        let projects = workspace.projects(of: row.id)
+        let home = { (item: SessionRowItem) in item.sessions.lazy.compactMap { workspace.project(of: $0) }.first }
+        let all = (projects: projects.map { project in (project: project, rows: rows.filter { home($0) === project }) },
+                   loose: projects.isEmpty ? rows : rows.filter { home($0) == nil }, live: workspace.liveRows(of: row.id))
+        guard !query.isEmpty, !row.matches(query) else { return all }
+        let has = { (text: String) in text.localizedStandardContains(query) }
+        // A tab of several panes is the panes found: the row is called by one of them.
+        let found = { (items: [SessionRowItem]) in
+            items.compactMap { item in
+                let sessions = item.sessions.filter { has(workspace.label(of: $0)) }
+                return sessions.isEmpty ? nil : SessionRowItem(id: item.id, tab: item.tab, sessions: sessions)
+            }
+        }
+        let some = (projects: all.projects.compactMap { group in
+            if has(group.project.name) { return group }
+            let rows = found(group.rows)
+            return rows.isEmpty ? nil : (project: group.project, rows: rows)
+        }, loose: found(all.loose), live: all.live.filter { has($0.title) })
+        // Nothing found under it: its group's name was, and that shows all of its hosts.
+        return some.projects.isEmpty && some.loose.isEmpty && some.live.isEmpty ? all : some
+    }
+
+    /// A project's name among the closed rows, which are kept as one line with commas between.
+    /// `dropTarget` while files from Finder are over the list.
+    private static let fileZone = "sidebar-files"
+
+    private static func rowID(_ project: Project) -> String {
+        "project:" + project.id.replacingOccurrences(of: "\0", with: ":").replacingOccurrences(of: ",", with: "%2C")
     }
 
     /// The session a row of several stands for: the one that has the keys, else the one its tab shows, else the first.
@@ -521,7 +602,7 @@ private struct HomeFooterView: View {
                 if let release = workspace.updates.available {
                     Button("Update to \(release.version)", systemImage: "arrow.down.circle.fill") { workspace.updates.open(release) }
                         .buttonStyle(.plain)
-                        .fontWeight(.semibold)
+                        .fontWeight(.medium)
                         .help("Soltz \(release.version) is available; opens its download page")
                         .transition(.opacity)
                 } else {
@@ -530,7 +611,7 @@ private struct HomeFooterView: View {
                 Spacer()
                 Button("Settings") { workspace.showingSettings = true }
                     .buttonStyle(.plain)
-                    .fontWeight(.semibold)
+                    .fontWeight(.medium)
                     .help("Terminal font and size")
             }
             .font(Theme.body)
@@ -559,7 +640,7 @@ private struct GroupRowView: View {
             Image(systemName: closed ? "folder.fill" : "folder").foregroundStyle(.secondary).frame(width: Theme.treeIcon)
                 .contentTransition(.symbolEffect(.replace)).accessibilityHidden(true)
             // Quieter than a host's name: a folder is where hosts are, not something to open.
-            Text(title).font(Theme.bodyStrong).foregroundStyle(.secondary).lineLimit(1)
+            Text(title).font(Theme.bodyMedium).foregroundStyle(.secondary).lineLimit(1)
             Spacer(minLength: 8)
             Text("\(count)").font(Theme.chromeRegular).monospacedDigit().foregroundStyle(.tertiary)
         }
@@ -605,7 +686,7 @@ private struct HostRowView: View {
             HomeLayout.chevron(visible: false, closed: closed, toggle: {}) // its slot: the chevron lies over the row, below
             Image(systemName: row.id == Workspace.thisMac ? "laptopcomputer" : "server.rack")
                 .foregroundStyle(live == true ? .primary : .secondary).frame(width: Theme.treeIcon).accessibilityHidden(true)
-            Text(row.name).font(Theme.bodyStrong).lineLimit(1).layoutPriority(1)
+            Text(row.name).font(Theme.bodyMedium).lineLimit(1).layoutPriority(1)
             if let live {
                 Circle().fill(live ? AnyShapeStyle(.green) : AnyShapeStyle(.tertiary)).frame(width: 6, height: 6)
                     .help(live ? "Connected" : "Session ended")
@@ -617,14 +698,13 @@ private struct HostRowView: View {
                 if hovering {
                     // What to open on it: its terminal or its files.
                     Menu {
-                        NewTabItems(terminal: { workspace.openTab(for: Dragged(kind: .host, id: row.id)) },
-                                    files: row.host.map { host in { workspace.connect(to: host, files: true) } })
+                        NewItems(host: row.id)
                     } label: {
                         Image(systemName: "plus").font(.system(size: Theme.paneIcon)).foregroundStyle(.secondary)
                             .frame(width: Theme.paneButton, height: Theme.paneButton).contentShape(.circle)
                     }
                     .menuStyle(.button).buttonStyle(.plain).menuIndicator(.hidden).fixedSize()
-                    .help("New tab on \(row.name): its terminal or its files")
+                    .help("New tab on \(row.name): a terminal, an agent, an editor, files or a page")
                     .accessibilityLabel("New Tab")
                     .transition(Theme.arrival)
                 } else {
@@ -680,6 +760,7 @@ private struct HostRowView: View {
 
     @ViewBuilder private var hostMenu: some View {
         Button("New Terminal Tab") { workspace.openTab(for: Dragged(kind: .host, id: row.id)) }
+        if row.id == Workspace.thisMac { Button("Add Project…") { workspace.addProject() } }
         if let host = row.host {
             Button("New Files Tab") { workspace.connect(to: host, files: true) }
             Divider()
@@ -720,7 +801,7 @@ private struct SessionRowView: View {
         let id = session.id
         let ended = row.allSatisfy(\.ended)
         let title = item.tab?.name ?? workspace.label(of: session)
-        let symbol = session.showsFiles ? TerminalSession.filesSymbol : "terminal"
+        let symbol = session.symbol
         let agent = workspace.agent(in: row.map(\.id))
         let close = { row.forEach { workspace.close($0.id) } }
         let renaming = workspace.renaming == id
@@ -803,6 +884,125 @@ private struct SessionRowView: View {
     }
 }
 
+/// A project under its host: a git repository's folder, or a folder kept by hand (a folder's icon, no git), the folder
+/// of the tabs in it. Its branch and how many files
+/// changed are at its right; a click opens and closes it, or opens a terminal in one that has no tab. Its menu is
+/// the work to do there: a terminal, an editor, its changes, a page on a port its programs listen on.
+private struct ProjectRowView: View {
+    let project: Project
+    let level: Int
+    let closed: Bool
+    let empty: Bool
+    let pill: Namespace.ID
+    let onToggle: () -> Void
+    @Environment(Workspace.self) private var workspace
+    @ViewState private var hovering = false
+
+    var body: some View {
+        let ports = workspace.ports(of: project), kept = workspace.pinned.contains(project.id)
+        let inside = workspace.sessions.values.filter { workspace.project(of: $0) === project }
+        let shell = inside.first { $0.editor == nil && !$0.showsFiles && $0.web == nil }
+        HStack(spacing: 4) {
+            Image(systemName: "chevron.right").font(.system(size: 9, weight: .semibold)).foregroundStyle(.secondary)
+                .rotationEffect(.degrees(closed || empty ? 0 : 90)).opacity(empty ? 0 : 1).frame(width: Theme.treeSlot)
+            Image(systemName: project.isRepository ? "shippingbox" : "folder").font(Theme.chromeRegular).foregroundStyle(.secondary).frame(width: Theme.treeIcon)
+                .accessibilityHidden(true)
+            Text(project.name).font(Theme.body).lineLimit(1)
+            Spacer(minLength: 4)
+            if hovering {
+                Menu { NewItems(project: project) } label: {
+                    Image(systemName: "plus").font(.system(size: Theme.paneIcon)).foregroundStyle(.secondary)
+                        .frame(width: Theme.paneButton, height: Theme.paneButton).contentShape(.circle)
+                }
+                .menuStyle(.button).buttonStyle(.plain).menuIndicator(.hidden).fixedSize()
+                .help("New tab in \(project.name): a terminal, an agent, an editor or files")
+                .accessibilityLabel("New Tab in \(project.name)")
+                .transition(Theme.arrival)
+            } else {
+                if let branch = project.branch {
+                    Text(branch).font(Theme.caption).foregroundStyle(.secondary).lineLimit(1).truncationMode(.middle)
+                }
+                if project.changed > 0 { LineCount(added: project.added, removed: project.removed, files: project.changed).font(Theme.caption) }
+            }
+        }
+        .modifier(Leaf(start: HomeLayout.inset(level), pill: HomeLayout.pillStart(level)) {
+            HomeLayout.highlight(hovering: hovering, selected: false, pill: pill)
+        })
+        .animation(Theme.motion, value: hovering)
+        .animation(Theme.motion, value: closed)
+        .onHover { hovering = $0 }
+        .onTapGesture { empty ? workspace.openTerminal(in: project) : onToggle() }
+        .contextMenu {
+            NewItems(project: project)
+            Divider()
+            if let any = shell ?? inside.first { Button("Review Changes") { workspace.review(any) }.disabled(project.changed == 0) }
+            if let shell { ForEach(ports, id: \.self) { port in Button("Open Preview of localhost:\(port)") { workspace.preview(port, beside: shell) } } }
+            Divider()
+            Button(kept ? "Remove from Sidebar" : "Keep in Sidebar") { workspace.pin(project, !kept) }
+        }
+        .help("\(project.root)\(project.branch.map { " on \($0)" } ?? "")\(project.changed > 0 ? ", \(project.changed) files changed" : "")")
+        .accessibilityElement(children: .combine)
+        .accessibilityLabel("\(project.name), project\(project.branch.map { ", branch \($0)" } ?? ""), \(project.changed) files changed")
+        .accessibilityValue(empty ? "No tabs" : closed ? "Collapsed" : "Expanded")
+        .accessibilityAddTraits(.isButton)
+    }
+}
+
+/// The agents that need the user, over the hosts whatever host they are on: the tree is in the order of places, and
+/// this is in the order of who waits. One asking is first, then those that stopped, the longest waiting first; each
+/// says what its agent said. A click shows its pane, and coming to a pane takes it off the list (`Workspace.noticed`).
+private struct NeedsYou: View {
+    @Environment(Workspace.self) private var workspace
+
+    var body: some View {
+        let needing = workspace.needing
+        if !needing.isEmpty {
+            VStack(alignment: .leading, spacing: 0) {
+                Text("Needs You").font(Theme.chromeStrong).foregroundStyle(.secondary)
+                    .padding(.horizontal, Theme.cardInset - Theme.rowInset).frame(height: Theme.rowHeight * 0.7)
+                ForEach(needing, id: \.id) { NeedRow(session: $0) }
+                Rectangle().fill(.separator).frame(height: 1).padding(.horizontal, Theme.cardInset - Theme.rowInset).padding(.vertical, 6)
+            }
+            .transition(Theme.arrival)
+        }
+    }
+}
+
+private struct NeedRow: View {
+    let session: TerminalSession
+    @Environment(Workspace.self) private var workspace
+    @ViewState private var hovering = false
+
+    var body: some View {
+        let title = workspace.label(of: session), key = workspace.key(ofSession: session.id)
+        let host = key == Workspace.thisMac ? "This Mac" : workspace.name(of: key)
+        let said = workspace.told[session.id]?.said ?? ""
+        HStack(alignment: .firstTextBaseline, spacing: 6) {
+            AgentMark(agent: session.agent ?? .waiting, program: workspace.program(in: [session.id]), size: 10)
+                .frame(width: Theme.treeIcon)
+            VStack(alignment: .leading, spacing: 2) {
+                HStack(spacing: 6) {
+                    Text(title).font(Theme.bodyMedium).lineLimit(1)
+                    Text(host).font(Theme.caption).foregroundStyle(.secondary).lineLimit(1)
+                }
+                if !said.isEmpty { Text(said).font(Theme.caption).foregroundStyle(.secondary).lineLimit(2) }
+            }
+            Spacer(minLength: 0)
+        }
+        .padding(.horizontal, Theme.cardInset - Theme.rowInset)
+        .padding(.vertical, 6)
+        .background { if hovering { Capsule().fill(.fill.quaternary) } }
+        .contentShape(.rect)
+        .onHover { hovering = $0 }
+        .onTapGesture { workspace.reveal(session.id) }
+        .help("\(title) on \(host): \(said)")
+        .accessibilityElement(children: .combine)
+        .accessibilityLabel("\(title) on \(host) needs you. \(said)")
+        .accessibilityAddTraits(.isButton)
+        .accessibilityAction { workspace.reveal(session.id) }
+    }
+}
+
 /// A session live on the host that is not open here: local hover state.
 private struct LiveRowView: View {
     let row: LiveRow
@@ -814,9 +1014,7 @@ private struct LiveRowView: View {
 
     var body: some View {
         let live = row.session
-        let folder = live.cwd?.split(separator: "/").last.map(String.init)
-        let named = [row.host, folder].compactMap(\.self)
-        let title = named.isEmpty ? "Session" : named.joined(separator: " · ")
+        let title = row.title
         let note = live.clients > 0 ? "Open on another device" : "Left running on the host"
         HStack(spacing: 4) {
             Image(systemName: "rectangle.connected.to.line.below").font(Theme.chromeRegular).frame(width: Theme.treeIcon)

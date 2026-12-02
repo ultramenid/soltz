@@ -57,16 +57,19 @@ public final class TerminalSurface: NSView {
     private var pointSize, lineHeight: CGFloat
     private(set) var renderer: TerminalRenderer?
     private(set) var scale: CGFloat = 0
-    /// The least time between two frames: output faster than this is drawn together. `frame` while the user works in
-    /// the pane, `idle` while a program prints on its own: an agent's spinner and a build's lines are as readable at
-    /// twenty frames a second, and each frame is the whole pane put over the glass again by the window server.
-    private static let frame: TimeInterval = 1 / 60, idle: TimeInterval = 1 / 20
-    /// How long after the user typed, scrolled or selected in it a pane with the keys keeps to `frame`.
+    /// The least time between two frames: output faster than this is drawn together. The display's own while the user
+    /// works in the pane (120 Hz on ProMotion, `least`), `idle` while a program prints on its own: an agent's spinner
+    /// and a build's lines are as readable at twenty frames a second, and each frame is the whole pane put over the
+    /// glass again by the window server.
+    private static let idle: TimeInterval = 1 / 20
+    /// How long after the user typed, scrolled or selected in it a pane with the keys is drawn at the display's rate.
     private static let attention: TimeInterval = 1
     private var owed = true, whole = true
     private var drawn: TimeInterval = 0
     /// When the frame owed is to be drawn, if it waits for its time.
     private var due: TimeInterval?
+    /// The wheel's frame is asked for and waits for the events behind it (`oweOnce`).
+    private var gathering = false
     /// Until when frames come at the display's own rate, not `frame`'s: the user is scrolling (`brisk`).
     private var briskUntil: TimeInterval = 0
     /// When the user last typed, scrolled or selected here (`attend`).
@@ -87,6 +90,10 @@ public final class TerminalSurface: NSView {
     /// The keys come here: the view is the one typed in, in the window typed in.
     public private(set) var hasKeys = false
     private var shown: VTCursor?
+    /// The find there is (`find`), let go of with the terminal held, as the library asks.
+    private var search: VTSearch?
+    /// When an image's animation has its next frame, if one plays and a frame is asked for then.
+    private var playing: TimeInterval?
 
     /// Keys typed and what the terminal answers its program. The answers come on the thread that calls `feed`.
     public var onInput: (@Sendable (Data) -> Void)? {
@@ -177,11 +184,28 @@ public final class TerminalSurface: NSView {
         }
     }
 
-    /// The least time between two frames at `now`: the display's own while the user scrolls (until `brisk`), `frame`
-    /// for a second after the user worked in a pane that has the keys (`attended`, nil without them), `idle` else.
+    /// A frame is owed for the wheel: drawn once the events that came with this one are taken too. A frame waits for
+    /// its drawable on the main thread (some 11 ms at 120 Hz, a band having two buffers) and the wheel's events come
+    /// every 8 ms: drawn one by one, each waited behind the last, and a second of scrolling ended a third of a second
+    /// behind the fingers. The events of one pass of the run loop are one frame, of where the fingers are by then.
+    func oweOnce() {
+        owed = true
+        guard !gathering else { return }
+        gathering = true
+        DispatchQueue.main.async { [weak self] in
+            guard let self else { return }
+            self.gathering = false
+            if self.owed { self.owe() }
+        }
+    }
+
+    /// The least time between two frames at `now`: the display's own (120 Hz on ProMotion, 60 at the least) while the
+    /// user scrolls or a picture plays (until `brisk`) and for a second after the user worked in a pane that has the
+    /// keys (`attended`, nil without them), the echo of a key first; `idle` else. Frames come only with output, so a
+    /// pane the user types in costs no more for it: a key's echo is drawn when it comes, not up to 16 ms later.
     static func least(now: TimeInterval, brisk: TimeInterval, attended: TimeInterval?, display: Int) -> TimeInterval {
         if now < brisk { return 1 / Double(max(60, display)) }
-        if let attended, now - attended < attention { return frame }
+        if let attended, now - attended < attention { return 1 / Double(max(60, display)) }
         return idle
     }
 
@@ -192,8 +216,38 @@ public final class TerminalSurface: NSView {
         attend()
     }
 
-    /// The user typed, scrolled or selected here: what follows, the echo first, is drawn at `frame`.
+    /// The user typed, scrolled or selected here: what follows, the echo first, is drawn at the display's rate.
     func attend() { attended = ProcessInfo.processInfo.systemUptime }
+
+    /// Find in the scrollback and on the screen: the newest match of `text` is selected and brought into view. ""
+    /// ends the find, and leaves nothing selected. Which match is selected (1 the newest) and how many there are.
+    public func find(_ text: String) -> (current: Int?, total: Int) {
+        let place = withTerminal { terminal -> (current: Int?, total: Int) in
+            guard !text.isEmpty else {
+                search = nil
+                terminal.clearSelection()
+                return (nil, 0)
+            }
+            if search == nil { search = VTSearch(terminal) }
+            search?.look(for: text)
+            search?.select(older: true)
+            return search?.place ?? (nil, 0)
+        }
+        brisk()
+        owe()
+        return place
+    }
+
+    /// The next match up through the history (`older`), or back down, round at either end.
+    public func findAgain(older: Bool) -> (current: Int?, total: Int) {
+        let place = withTerminal { _ in
+            search?.select(older: older)
+            return search?.place ?? (nil, 0)
+        }
+        brisk()
+        owe()
+        return place
+    }
 
     /// The keys came or went: the program is told if it asked to be (`report(focus:)`).
     func focus(_ has: Bool) {
@@ -226,7 +280,7 @@ public final class TerminalSurface: NSView {
     func shine() {
         guard !NSWorkspace.shared.accessibilityDisplayShouldReduceMotion else { return }
         shining = ProcessInfo.processInfo.systemUptime
-        attend() // its frames are a sixtieth of a second apart
+        attend() // its frames at the display's rate
         owe()
     }
 
@@ -350,8 +404,10 @@ public final class TerminalSurface: NSView {
         guard let renderer, bounds.width > 0, bounds.height > 0 else { return }
         // The terminal is held for the copy only; the program writes on while the copy is drawn.
         let now = ProcessInfo.processInfo.systemUptime
+        var due: TimeInterval?
         let dirty: VTFrame.Dirty? = shared.with { terminal in
             shared.told = false
+            due = terminal.playImages(now: now) // an animation's frame due now is the picture's before it is read
             // A program in the middle of a frame of its own (synchronized output) is not drawn half done. Its end is
             // output like any other and brings the frame; one that never ends it is waited on for `patience`, and
             // then its frame is ended for it, as Ghostty does: a program killed in one would hold every frame after.
@@ -359,7 +415,24 @@ public final class TerminalSurface: NSView {
                 if now - (held ?? now) < Self.patience { return nil }
                 terminal.endSynchronized()
             }
-            return state.update(from: terminal)
+            let dirty = state.update(from: terminal)
+            // An image's pixels are the terminal's, read while it is held, and only for one whose texture is not
+            // of them already: a browser's frame, not every frame a cursor blinks in.
+            if state.imagesChanged {
+                for image in state.images where renderer.needsPixels(image) {
+                    terminal.withImagePixels(id: image.id) { renderer.upload(image, width: $0, height: $1, rgba: $2) }
+                }
+            }
+            return dirty
+        }
+        // The next frame of an animation is asked for once, when it is due: none while nothing plays.
+        if let due, playing.map({ due < $0 }) ?? true {
+            playing = due
+            DispatchQueue.main.asyncAfter(deadline: .now() + max(0, due - now)) { [weak self] in
+                guard let self, self.playing == due else { return }
+                self.playing = nil
+                self.owe()
+            }
         }
         guard let dirty else {
             owed = true
@@ -375,9 +448,13 @@ public final class TerminalSurface: NSView {
         let glint = shining.map { Float((now - $0) / Self.shineFor) }.flatMap { $0 < 1 ? $0 : nil }
         if glint == nil { shining = nil }
         defer { if shining != nil { owe() } } // the next frame of it, and the frame after its last
-        guard whole || dirty != .clean || state.cursor != shown || renderer.preedit != keys.marked || renderer.cursorVisible != lit
+        guard whole || dirty != .clean || state.imagesChanged || state.cursor != shown || renderer.preedit != keys.marked || renderer.cursorVisible != lit
             || renderer.cursorHollow == hasKeys || renderer.shine != glint else { return framesSkipped += 1 }
         (renderer.preedit, renderer.cursorVisible, renderer.cursorHollow, renderer.shine) = (keys.marked, lit, !hasKeys, glint)
+        // A picture that changes is a program playing frames (terminal-browser at the display's rate): they are drawn
+        // as they come, as while scrolling, not at a twentieth of a second. A quarter of a second after the last one,
+        // `least` is what it was.
+        if state.imagesChanged { briskUntil = now + 0.25 }
         let changed = renderer.prepare(state, dirty: whole ? .full : dirty)
         state.clean()
         // What every line has to be drawn for is a new layer or a new size as much as new text: drawn, whatever changed.

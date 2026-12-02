@@ -40,6 +40,15 @@ final class TerminalSession {
     /// Keystrokes and terminal replies, for the workspace to route.
     @ObservationIgnored let input: AsyncStream<Data>
     var title: String
+    /// Its find bar, while it is open (`FindBar`).
+    var find: Find?
+    struct Find {
+        var text = ""
+        /// Which match is selected (1 the newest), and how many there are.
+        var place: (current: Int?, total: Int) = (nil, 0)
+        /// Asked for again (⌘F): the field takes the keys back.
+        var asked = 0
+    }
     /// An agent in the shell, by the mark it puts before its title (`titled`): a spinner's frame while it works, `✳`
     /// while it waits to be told. The mark is not in `title`; `AgentMark` draws it. It is asking when it called for
     /// the user (`SoltzTerminalModel.onAttention`) and the user has not come to its pane since.
@@ -68,7 +77,16 @@ final class TerminalSession {
     /// The latest `ssh-step` while connecting.
     private(set) var step: String?
     /// The working directory: an SSH session's from `ssh-cwd`, a local shell's from the terminal (OSC 7).
-    private(set) var cwd: String?
+    private(set) var cwd: String? {
+        didSet { if cwd != oldValue { onMoved?() } }
+    }
+    /// The shell is in another folder: its project is asked again (`Workspace.refreshProject`).
+    @ObservationIgnored var onMoved: (() -> Void)?
+    /// The git repository the pane is in, by its top folder: its project (Projects.swift). Nil in none.
+    var project: String?
+    /// The TCP ports this Mac's programs in the pane listen on: a dev server to show a page of.
+    var ports: [Int] = []
+    @ObservationIgnored var projectAsked: ContinuousClock.Instant?
     /// A persistent SSH session's multiplexer once attached, from `ssh-mux-mode`: "tmux" or "screen".
     private(set) var muxMode: String?
     /// A changed host key waiting for the user's answer.
@@ -87,6 +105,30 @@ final class TerminalSession {
     /// What marks a files session in the sidebar, on its tab and in its pane: a list in the frame the terminal's
     /// prompt is in, not the folder a group of hosts has.
     static let filesSymbol = "list.bullet.rectangle"
+    /// Its pane is a web page on this Mac (WebPane.swift) instead of a terminal: no shell is behind it.
+    private(set) var web: WebPage?
+    static let webSymbol = "globe"
+    /// Its pane is a code editor on `filesPath` (EditorPane.swift): this Mac's with no shell behind it, or, with
+    /// `args`, its host's over a connection of its own, as a files pane's is (`showsFiles` is true for that one too).
+    private(set) var editor: EditorPage?
+    static let editorSymbol = "chevron.left.forwardslash.chevron.right"
+    /// What marks it in the sidebar, on its tab and in its pane.
+    var symbol: String {
+        web != nil ? Self.webSymbol : editor != nil ? Self.editorSymbol : showsFiles ? Self.filesSymbol : "terminal"
+    }
+
+    /// A code editor in its pane. On this Mac it is open as a shell is once attached; a host's opens with its connection.
+    func show(editor page: EditorPage) {
+        editor = page
+        if args == nil { isAttached = true }
+    }
+
+    /// A page in its pane, open as a shell is once attached; the page names it.
+    func show(_ page: WebPage) {
+        web = page
+        isAttached = true
+        page.onTitle = { [weak self] in self?.title = $0 }
+    }
     /// The connect in flight; cancelling it cancels the connect.
     @ObservationIgnored var connectTask: Task<Void, Never>?
     /// It was connected once: a persistent session's Reconnect then only attaches (`attachOnly`).
@@ -288,6 +330,7 @@ final class TerminalSession {
     @discardableResult
     func close(postCommand: String? = nil) -> Task<Void, Never> {
         isClosed = true
+        web?.close()
         connectTask?.cancel()
         outbox.finish()
         typed.finish()

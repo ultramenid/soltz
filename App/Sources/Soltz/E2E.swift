@@ -89,6 +89,7 @@ enum E2E {
         await agents(workspace, host, check)
         await backAndForth(workspace, primary, host, check)
         await files(workspace, server, primary, check)
+        await editor(workspace, primary, check)
         await reconnect(workspace, server, primary, check)
         await persistence(workspace, server, primary, host, check)
         await authFailures(workspace, server, check)
@@ -273,6 +274,84 @@ enum E2E {
         check("leaving the workspace keeps the session alive (it still runs commands); the host's row shows it live and returns to its workspace, no new connection",
               home && alive && workspace.shown == host.id && workspace.activeSession === primary && workspace.sessions.count == sessions
                   && primary.reconnectAttempts == 0, "")
+    }
+
+    // MARK: - i½. Code editor on a host
+
+    /// A code editor opened from the SSH session: its folder listed over SFTP, a file changed since its commit marked by
+    /// the host's git (run over that connection), and an edit saved back to the host. The folder is the session's
+    /// directory, made a repository for this step and left as it was.
+    private static func editor(_ workspace: Workspace, _ primary: TerminalSession, _ check: Check) async {
+        guard let folder = primary.cwd, !folder.isEmpty else { return check("editor: the session's directory is known", false, "") }
+        let file = folder + "/edit-me.swift"
+        defer {
+            try? FileManager.default.removeItem(atPath: file)
+            try? FileManager.default.removeItem(atPath: folder + "/.git")
+        }
+        guard (try? put(file, Data("let a = 1\n".utf8))) != nil, await GitRunner.local.run(["init", "-q"], folder) != nil,
+              await GitRunner.local.run(["add", "edit-me.swift"], folder) != nil,
+              await GitRunner.local.run(["-c", "user.name=Soltz", "-c", "user.email=e2e@soltz.invalid", "commit", "-qm", "First"], folder) != nil,
+              (try? put(file, Data("let a = 2\n".utf8))) != nil
+        else { return check("editor: a repository made in the session's directory", false, "") }
+        // A files pane's "Edit With" › Soltz Editor: an editor of the host beside it, the file open in it once connected.
+        workspace.duplicate(primary, .tab, files: true)
+        if let filesPane = workspace.activeSession, filesPane !== primary, filesPane.showsFiles {
+            workspace.edit([file], from: filesPane)
+            let beside = workspace.activeSession
+            let shown = await wait(20) { beside?.editor?.tabs.contains(file) == true && beside?.editor?.current == file }
+            check("a host's file from its files pane's Edit With › Soltz Editor opens in an editor of that host beside the pane",
+                  beside !== filesPane && beside?.args != nil && beside?.editor != nil && shown
+                      && workspace.layout.root?.sessionIds == [filesPane.id, beside?.id ?? ""],
+                  "tabs \(beside?.editor?.tabs ?? []), panes \(workspace.layout.root?.leaves.count ?? 0)")
+            workspace.layout.splitTabs.first { $0.root.sessionIds.contains(filesPane.id) }.map { workspace.closeTab($0.id) }
+        } else {
+            check("a files pane opens from an SSH session", false, "")
+        }
+        let tabs = workspace.tabs.count
+        workspace.duplicate(primary, .tab, editor: true)
+        let pane = workspace.activeSession, page = pane?.editor
+        let opened = pane !== primary && pane?.args != nil && pane?.showsFiles == true && workspace.tabs.count == tabs + 1
+        let listed = await wait(20) { page?.rows.contains { $0.entry.name == "edit-me.swift" } == true }
+        let marked = await wait(15) {
+            page?.rows.first { $0.entry.name == "edit-me.swift" }.flatMap { page?.change(of: $0.entry) } == .modified
+        }
+        check("a code editor from an SSH session opens its own connection, lists the folder over SFTP, and marks a changed file from the host's git",
+              opened && listed && marked, "opened \(opened), listed \(listed), marked \(marked), changes \(page?.changes?.count ?? -1)")
+        // The SSH session's project is the repository it is in, asked of the host's git, and a terminal opened in
+        // the project starts in its folder.
+        workspace.refreshProject(of: primary, cooldown: .zero)
+        let known = await wait(15) { (workspace.project(of: primary)?.changed ?? 0) > 0 } // the changed file, and what else is in that folder
+        if let project = workspace.project(of: primary) {
+            let before = Set(workspace.sessions.keys)
+            workspace.openTerminal(in: project)
+            let opened = workspace.sessions.values.first { !before.contains($0.id) }
+            check("a host's pane is in the project of the repository it is in, and a terminal opened in the project starts in its folder",
+                  known && workspace.projects(of: workspace.key(ofSession: primary.id)).contains { $0 === project }
+                      && opened?.args?["initialCwd"]?.string == project.root, "root \(project.root), cwd \(opened?.args?["initialCwd"]?.string ?? "none")")
+            opened.map { workspace.close($0.id) }
+        } else {
+            check("a host's pane is in the project of the repository it is in", false, "known \(known)")
+        }
+        var saved = false
+        if let page, let entry = page.rows.first(where: { $0.entry.name == "edit-me.swift" })?.entry {
+            // The Changes tab's diff of it, from the host's git: the old line beside the new, the changed word marked.
+            await page.loadDiff(entry.path)
+            let diff = page.diffs[entry.path]
+            check("a changed file's diff is read from the host's git, side by side",
+                  diff?.rows == [.init(old: 0, new: 0, changed: true)] && diff?.old.lines == ["let a = 1"] && diff?.new.lines == ["let a = 2"]
+                      && diff?.new.words[0] == [NSRange(location: 8, length: 1)], "rows \(diff?.rows.count ?? -1)")
+            page.open(entry)
+            if await wait(10, until: { page.current != nil }), let open = page.current.flatMap({ page.open[$0] }) {
+                open.text.replaceCharacters(in: NSRange(location: 0, length: open.text.length), with: "let a = 3\n")
+                open.dirty = true
+                page.save()
+                saved = await wait(10) { !open.dirty && (try? String(contentsOfFile: file, encoding: .utf8)) == "let a = 3\n" }
+            }
+        }
+        check("an edit in a host's file is saved back to the host over SFTP", saved,
+              (try? String(contentsOfFile: file, encoding: .utf8)) ?? "unreadable")
+        if let tab = workspace.layout.activeSplitTabId, pane !== primary { workspace.closeTab(tab) }
+        workspace.reveal(primary.id)
     }
 
     // MARK: - i. Files

@@ -182,7 +182,7 @@ extension TerminalSurface {
         if let bytes = withTerminal({ _ in mouse?.wheel(rows: -rows, at: at, mods: mods) }) {
             if !bytes.isEmpty { onInput?(bytes) }
         } else {
-            owe() // the library says by itself that a scroll changed every row (VTSelectionTests)
+            oweOnce() // the library says by itself that a scroll changed every row (VTSelectionTests)
         }
     }
 

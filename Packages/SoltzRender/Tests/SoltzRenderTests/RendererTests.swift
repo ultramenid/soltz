@@ -251,3 +251,35 @@ private let white: [UInt8] = [255, 255, 255, 255], black: [UInt8] = [0, 0, 0, 25
     drawn.write("")
     #expect(same())
 }
+
+/// An image a program sends (kitty graphics) is drawn where it was placed and at the size it asked for, its lines are
+/// presented when it comes and when it goes, and the text it is behind or over is drawn in the library's order.
+@MainActor @Test func anImageIsDrawnWhereItsProgramPlacedIt() throws {
+    let terminal = try #require(VTTerminal(columns: 10, rows: 4))
+    let (frame, renderer) = (try #require(VTFrame()), try #require(TerminalRenderer(pointSize: 13, scale: 2)))
+    let (wide, high) = (Int(renderer.cell.width), Int(renderer.cell.height))
+    #expect(terminal.resize(columns: 10, rows: 4, cellWidth: UInt32(wide), cellHeight: UInt32(high)))
+    func draw(_ output: String) throws -> (IndexSet, CGImage) {
+        terminal.write(Data(output.utf8))
+        let dirty = frame.update(from: terminal)
+        for image in frame.images where renderer.needsPixels(image) {
+            terminal.withImagePixels(id: image.id) { renderer.upload(image, width: $0, height: $1, rgba: $2) }
+        }
+        defer { frame.clean() }
+        let changed = renderer.prepare(frame, dirty: dirty)
+        return (changed, try #require(renderer.image(width: wide * 10, height: high * 4)))
+    }
+    func colour(_ picture: CGImage, column: Int, row: Int) -> [UInt8] { pixel(picture, x: column * wide + wide / 2, y: row * high + high / 2) }
+    _ = try draw("")
+
+    // One red pixel, two cells wide and a line high, on the second line from the third column: over no text.
+    let red = Data([255, 0, 0, 255]).base64EncodedString()
+    var (changed, picture) = try draw("\r\n  \u{1b}_Ga=T,f=32,i=1,s=1,v=1,c=2,r=1,C=1;\(red)\u{1b}\\")
+    #expect(changed.contains(1) && !changed.contains(3))
+    #expect(colour(picture, column: 2, row: 1) == [0, 0, 255, 255] && colour(picture, column: 3, row: 1) == [0, 0, 255, 255]) // BGRA
+    #expect(colour(picture, column: 4, row: 1) == clear && colour(picture, column: 2, row: 0) == clear)
+
+    // Deleted: its line is presented again, and is clear.
+    (changed, picture) = try draw("\u{1b}_Ga=d,d=A\u{1b}\\")
+    #expect(changed.contains(1) && colour(picture, column: 3, row: 1) == clear) // column 2 has the cursor
+}

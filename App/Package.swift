@@ -6,7 +6,10 @@ let package = Package(
     name: "Soltz",
     platforms: [.macOS("27.0")],
     dependencies: [
+        .package(path: "../Packages/CodeEditSourceEditor"),
+        .package(path: "../Packages/CodeEditTextView"),
         .package(path: "../Packages/SoltzCore"),
+        .package(path: "../Packages/SoltzLanguages"),
         .package(path: "../Packages/SoltzFilesUI"),
         .package(path: "../Packages/SoltzHostsUI"),
         .package(path: "../Packages/SoltzKeychainUI"),
@@ -19,7 +22,10 @@ let package = Package(
         .executableTarget(
             name: "Soltz",
             dependencies: [
+                .product(name: "CodeEditSourceEditor", package: "CodeEditSourceEditor"),
+                .product(name: "CodeEditTextView", package: "CodeEditTextView"),
                 .product(name: "SoltzCore", package: "SoltzCore"),
+                .product(name: "SoltzLanguages", package: "SoltzLanguages"),
                 .product(name: "SoltzFilesUI", package: "SoltzFilesUI"),
                 .product(name: "SoltzHostsUI", package: "SoltzHostsUI"),
                 .product(name: "SoltzKeychainUI", package: "SoltzKeychainUI"),

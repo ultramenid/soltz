@@ -197,7 +197,7 @@ extension Workspace {
     /// neither opens Quick Connect prefilled. Other connection types cannot open yet. `files` opens the tab on the
     /// host's files instead of its terminal.
     @discardableResult
-    func connect(to host: Connection, _ placement: Placement = .tab, files: Bool = false) -> TerminalSession? {
+    func connect(to host: Connection, _ placement: Placement = .tab, files: Bool = false, in folder: String? = nil) -> TerminalSession? {
         guard host.connectionType == .ssh else {
             failure = Failure(title: "\(Self.typeName(host.connectionType)) Hosts Aren’t Available Yet",
                               message: "Soltz connects to SSH hosts for now.")
@@ -214,6 +214,7 @@ extension Workspace {
             }
             args = try connectArgs(for: host, login: login)
             if files { args = Self.forFiles(args) }
+            if let folder, !folder.isEmpty { args["initialCwd"] = .string(folder) } // a project's folder (`openTerminal`)
         } catch {
             failure = Failure(title: "Couldn’t Connect", message: describe(error))
             return nil
@@ -301,9 +302,21 @@ extension Workspace {
     /// Another session like `source`, upstream's "Duplicate in split" (src/services/duplicateSession.ts:46): a second
     /// connection to the same host, in the session's directory; for a local shell, or none, a local shell, in its. It shows
     /// what `source` shows, its terminal or its files, unless `files` says which.
-    /// With `joining` it is no new session but that one, live on the host already (`forAttaching`).
-    func duplicate(_ source: TerminalSession?, _ placement: Placement, files: Bool? = nil, joining: LiveSession? = nil) {
-        guard let source, source.args != nil else { return newLocalTerminal(placement, in: source?.front?.folder ?? source?.cwd) }
+    /// With `joining` it is no new session but that one, live on the host already (`forAttaching`). With `editor`, or
+    /// from an editor, it is a code editor on that folder, over a connection as a files pane's (EditorPane.swift).
+    /// An editor opens `opening` once it has its connection, the first shown.
+    func duplicate(_ source: TerminalSession?, _ placement: Placement, files: Bool? = nil, editor: Bool = false, joining: LiveSession? = nil,
+                   in place: String? = nil, opening: [String] = []) {
+        let editor = editor || files == nil && source?.editor != nil
+        guard let source, source.args != nil else {
+            if editor {
+                newEditorPane(placement, from: source)
+                return
+            }
+            newLocalTerminal(placement, in: source?.front?.folder ?? source?.cwd)
+            return
+        }
+        let files = editor ? true : files
         // The host's login and its way in (proxy, jump hosts, knock) are read again. A session whose saved host was
         // deleted since has neither left (`connectSsh` wiped them): it is refused rather than dialled directly.
         var args: JSONObject
@@ -320,7 +333,7 @@ extension Workspace {
         }
         if files ?? source.showsFiles { args = Self.forFiles(args) }
         // Where the session is: a files pane's folder, a terminal's directory.
-        let folder = source.showsFiles ? source.filesPath : source.cwd ?? ""
+        let folder = place ?? (source.showsFiles ? source.filesPath : source.cwd ?? "")
         args["sessionId"] = .string(Self.newSessionID())
         args["attachOnly"] = .null
         args["initialCwd"] = nullable(folder.isEmpty ? nil : folder)
@@ -329,6 +342,10 @@ extension Workspace {
         session.hostID = source.hostID
         session.showsFiles = files ?? source.showsFiles
         session.filesPath = folder
+        if editor {
+            showEditor(in: session)
+            session.editor?.reopening = (opening, opening.first) // read by `start`, once connected
+        }
         add(session, placement)
         open(session, args)
     }
@@ -454,6 +471,11 @@ struct LiveRow: Identifiable {
     var id: String { "live:\(key):\(session.sessionId)" }
     /// A Quick Connect host's `user@host`: its rows are under This Mac, which is no name for it.
     var host: String? { key.hasPrefix(Workspace.quick) ? String(key.dropFirst(Workspace.quick.count)) : nil }
+    /// What its row is called, and found by: a Quick Connect host's name, then the folder it is in.
+    var title: String {
+        let named = [host, session.cwd?.split(separator: "/").last.map(String.init)].compactMap(\.self)
+        return named.isEmpty ? "Session" : named.joined(separator: " · ")
+    }
 }
 
 /// `value` as a JSON string, or null.

@@ -79,6 +79,7 @@ struct FilesPane: View {
                              onEdit: { items, app in
                                  for item in items { queue.edit(item, on: host) { FilePaneView.open($0, with: app) } }
                              },
+                             onEditor: { workspace.edit($0.map(\.path), from: session) },
                              onReceive: { items, source, folder in
                                  queue.enqueue(items, from: source, to: host, into: folder) { reload += 1 }
                              })

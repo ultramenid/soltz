@@ -35,6 +35,7 @@ public final class VTTerminal {
 
     /// Nil when the library cannot make a terminal of that size.
     public init?(columns: UInt16, rows: UInt16) {
+        _ = pngDecoder // the process's, before the first terminal uses the library
         var made: GhosttyTerminal?
         guard ghostty_terminal_new(nil, &made, columns, rows) == GHOSTTY_SUCCESS, let made else { return nil }
         raw = made
@@ -49,6 +50,7 @@ public final class VTTerminal {
         // at. The library's is one page, some hundreds of lines.
         var kept = 50_000_000
         ghostty_terminal_set(raw, GHOSTTY_TERMINAL_OPT_SCROLLBACK_MAX_BYTES, &kept)
+        keepImages()
         // As in the shipped engine, from the start and after a reset: a grapheme is one cell's (mode 2027; without it a
         // flag is two letters and a skin tone a square beside its emoji), and the cursor blinks until a program says
         // otherwise (Ghostty's `cursor-style-blink` left alone).
