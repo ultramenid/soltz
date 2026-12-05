@@ -18,62 +18,22 @@ import CodeEditTextView
 class LineFoldRibbonView: NSView {
     struct HoverAnimationDetails: Equatable {
         var fold: FoldRange?
-        var foldMask: CGPath?
-        var timer: Timer?
         var progress: CGFloat = 0.0
 
         static let empty = HoverAnimationDetails()
-
-        public static func == (_ lhs: HoverAnimationDetails, _ rhs: HoverAnimationDetails) -> Bool {
-            lhs.fold == rhs.fold && lhs.foldMask == rhs.foldMask && lhs.progress == rhs.progress
-        }
     }
 
-    static let width: CGFloat = 7.0
+    /// Soltz: room for a chevron (`LineFoldRibbonView+Draw.swift`).
+    static let width: CGFloat = 12.0
 
     var model: LineFoldModel?
 
     @Invalidating(.display)
     var hoveringFold: HoverAnimationDetails = .empty
 
+    /// Soltz: the pointer is over the gutter, so every fold's chevron shows (`GutterView.mouseEntered`).
     @Invalidating(.display)
-    var backgroundColor: NSColor = NSColor.controlBackgroundColor
-
-    @Invalidating(.display)
-    var markerColor = NSColor(
-        light: NSColor(deviceWhite: 0.0, alpha: 0.1),
-        dark: NSColor(deviceWhite: 1.0, alpha: 0.2)
-    ).cgColor
-
-    @Invalidating(.display)
-    var markerBorderColor = NSColor(
-        light: NSColor(deviceWhite: 1.0, alpha: 0.4),
-        dark: NSColor(deviceWhite: 0.0, alpha: 0.4)
-    ).cgColor
-
-    @Invalidating(.display)
-    var hoverFillColor = NSColor(
-        light: NSColor(deviceWhite: 1.0, alpha: 1.0),
-        dark: NSColor(deviceWhite: 0.17, alpha: 1.0)
-    ).cgColor
-
-    @Invalidating(.display)
-    var hoverBorderColor = NSColor(
-        light: NSColor(deviceWhite: 0.8, alpha: 1.0),
-        dark: NSColor(deviceWhite: 0.4, alpha: 1.0)
-    ).cgColor
-
-    @Invalidating(.display)
-    var foldedIndicatorColor = NSColor(
-        light: NSColor(deviceWhite: 0.0, alpha: 0.3),
-        dark: NSColor(deviceWhite: 1.0, alpha: 0.6)
-    ).cgColor
-
-    @Invalidating(.display)
-    var foldedIndicatorChevronColor = NSColor(
-        light: NSColor(deviceWhite: 1.0, alpha: 1.0),
-        dark: NSColor(deviceWhite: 0.0, alpha: 1.0)
-    ).cgColor
+    var gutterHovered = false
 
     override public var isFlipped: Bool {
         true
@@ -104,7 +64,7 @@ class LineFoldRibbonView: NSView {
         trackingAreas.forEach(removeTrackingArea)
         let area = NSTrackingArea(
             rect: bounds,
-            options: [.mouseMoved, .activeInKeyWindow, .mouseEnteredAndExited],
+            options: [.mouseMoved, .activeInKeyWindow, .mouseEnteredAndExited, .inVisibleRect],
             owner: self,
             userInfo: nil
         )
@@ -185,33 +145,8 @@ class LineFoldRibbonView: NSView {
     /// Set the current hovered fold. This method determines when an animation is required and will facilitate it.
     /// - Parameter fold: The fold to set as the current hovered fold.
     func setHoveredFold(fold: FoldRange) {
-        defer {
-            model?.emphasizeBracketsForFold(fold)
-        }
-
-        hoveringFold.timer?.invalidate()
-        // We only animate the first hovered fold. If the user moves the mouse vertically into other folds we just
-        // show it immediately.
-        if hoveringFold.fold == nil {
-            let duration: TimeInterval = 0.2
-            let startTime = CACurrentMediaTime()
-
-            hoveringFold = HoverAnimationDetails(
-                fold: fold,
-                timer: Timer.scheduledTimer(withTimeInterval: 1/60, repeats: true) { [weak self] timer in
-                    guard let self = self else { return }
-                    let now = CACurrentMediaTime()
-                    let time = CGFloat((now - startTime) / duration)
-                    self.hoveringFold.progress = min(1.0, time)
-                    if self.hoveringFold.progress >= 1.0 {
-                        timer.invalidate()
-                    }
-                }
-            )
-            return
-        }
-
-        // Don't animate these
+        // Soltz: no brackets emphasised; the fold's hairline shows its lines.
+        // Soltz: shown at once, no timer at 60 a second for a fade.
         hoveringFold = HoverAnimationDetails(fold: fold, progress: 1.0)
     }
 }

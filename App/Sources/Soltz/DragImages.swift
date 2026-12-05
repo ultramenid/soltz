@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 import AppKit
+import SoltzCanvas
 import SoltzFilesUI
 import SwiftUI
 
@@ -34,7 +35,7 @@ enum DragImages {
         let entries = PaneDrag.starting
         PaneDrag.starting = []
         if staged { note = "drag began from \(type(of: view)) with \(items.count) item(s), \(entries.count) file(s) noted" }
-        guard view is NSTableView, let first = entries.first, !items.isEmpty else { return nil }
+        guard view is NSTableView || view is CanvasView, let first = entries.first, !items.isEmpty else { return nil }
         let title = items.count == 1 ? first.name : "\(items.count) items"
         let symbol = items.count > 1 ? "doc.on.doc" : first.isDir ? "folder" : "doc"
         var image: NSImage?

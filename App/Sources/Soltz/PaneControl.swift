@@ -43,7 +43,7 @@ extension Workspace {
             // too deep for a socket's path (104 bytes, as a test run's is) is said only to a user who asked for it.
             unsetenv(Self.terminalSocketVariable)
             if self?.panesAllowed == true { self?.failure = Failure(title: "Couldn’t Let Programs Open Panes", message: $0) }
-        }) { [weak self] line in
+        }) { [weak self] line, _ in
             await self?.paneReply(to: line)
         }
     }
@@ -71,13 +71,9 @@ extension Workspace {
         case "hello":
             return ["name": "soltz", "methods": .array(panesAllowed ? Self.paneMethods.map(JSONValue.string) : [])]
         case "getCurrentPane":
-            let panes = localPanes.map { (pane: $0, tty: $0.session.tty) }
-            // The caller may be under a pty no pane owns (a multiplexer, an agent's wrapper): its ancestors are asked
-            // then, and the pane is the one whose terminal comes first among them.
-            var ttys = params["tty"]?.string.map { [$0] } ?? []
-            if case .int(let pid)? = caller["pid"], let pid = pid_t(exactly: pid) { ttys += TerminalSession.ancestry(of: pid).compactMap(TerminalSession.tty(of:)) }
-            let found = ttys.lazy.compactMap { tty in panes.first { $0.tty == tty }?.pane }.first
-            return ["pane": found.map(Self.json) ?? .null]
+            var pid: pid_t = 0
+            if case .int(let given)? = caller["pid"] { pid = pid_t(exactly: given) ?? 0 }
+            return ["pane": localPane(ofProcess: pid, tty: params["tty"]?.string).map(Self.json) ?? .null]
         case "listPanes":
             return ["panes": .array(localPanes.map { pane in
                 let front = pane.session.front
@@ -93,12 +89,7 @@ extension Workspace {
         case "sendText":
             let pane = try localPane(params["pane"])
             guard let text = params["text"]?.string else { throw PaneRefusal("sendText takes a text.") }
-            // As terminal-browser's own terminals send it: lines as one paste, so a line's end does not send it early.
-            if text.unicodeScalars.contains("\n") {
-                pane.session.send(Data(("\u{1B}[200~" + text.replacingOccurrences(of: "\u{1B}[201~", with: "") + "\u{1B}[201~").utf8))
-            } else if !text.isEmpty {
-                pane.session.send(Data(text.utf8))
-            }
+            Self.type(text, into: pane.session)
             return [:]
         case "pasteKey":
             // A key, not a paste: an agent reads the clipboard's picture when it sees ⌃V.
@@ -112,6 +103,125 @@ extension Workspace {
         }
     }
 
+    /// As terminal-browser's own terminals send it: lines as one paste, so a line's end does not send it early.
+    private static func type(_ text: String, into session: TerminalSession) {
+        if text.unicodeScalars.contains("\n") {
+            session.send(Data(("\u{1B}[200~" + text.replacingOccurrences(of: "\u{1B}[201~", with: "") + "\u{1B}[201~").utf8))
+        } else if !text.isEmpty {
+            session.send(Data(text.utf8))
+        }
+    }
+
+    /// The pane a program runs in: the one on `tty`, else the one whose terminal comes first among the program's
+    /// ancestors'. It may be under a pty no pane owns (a multiplexer, an agent's wrapper) or under none (an agent's
+    /// server, which is its `nc`).
+    private func localPane(ofProcess pid: pid_t, tty: String? = nil) -> (session: TerminalSession, tab: SplitTab, leaf: LeafNode)? {
+        let panes = localPanes.map { (pane: $0, tty: $0.session.tty) }
+        let ttys = (tty.map { [$0] } ?? []) + (pid > 1 ? TerminalSession.ancestry(of: pid).compactMap(TerminalSession.tty(of:)) : [])
+        return ttys.lazy.compactMap { tty in panes.first { $0.tty == tty }?.pane }.first
+    }
+
+    // MARK: - The agents' tools (Agents.swift)
+
+    nonisolated static let agentPaneTools = ["list_panes", "read_pane", "send_to_pane", "open_pane", "close_pane"]
+
+    /// What one of the agents' pane tools says, and whether that is a failure; nil for a tool that is none of them.
+    /// The socket's own panes under the socket's own switch, by the id a pane's header shows: a local terminal in a
+    /// tab, never a host's session. `pid` is the agent's end of its connection, which tells the pane it is in.
+    /// Nothing typed or read is logged.
+    func agentPaneCall(_ tool: String, _ arguments: JSONValue, from pid: pid_t) async -> (text: String, failed: Bool)? {
+        guard Self.agentPaneTools.contains(tool) else { return nil }
+        guard panesAllowed else {
+            return ("Soltz isn’t letting programs use its panes. Ask the user to turn on Settings › Let Programs Open Panes, then call again.", true)
+        }
+        let own = localPane(ofProcess: pid), mine = own?.session
+        do {
+            switch tool {
+            case "list_panes":
+                let lines = macPanes.map { pane in
+                    let session = pane.session, front = session.front
+                    var place = front?.folder ?? session.cwd ?? "", running = front?.agent ?? session.program ?? front?.argv.first.map { ($0 as NSString).lastPathComponent } ?? ""
+                    if let page = session.web { (place, running) = (page.url?.absoluteString ?? "", "web page") }
+                    if let editor = session.editor { (place, running) = (editor.root, "editor") }
+                    let state = session.agent.map { " (\($0.rawValue))" } ?? ""
+                    return [session.shortID, label(of: session), place, running + state, session === mine ? "(yours)" : ""].joined(separator: "\t")
+                }
+                return (lines.isEmpty ? "No pane of this Mac is open in a tab in Soltz." : lines.joined(separator: "\n"), false)
+            case "open_pane":
+                // Beside the pane named, else the caller's own, in its tab: a shell in its folder that stays when the
+                // command ends, or an editor on `path`, or a page at `address`.
+                guard let source = try arguments["beside"].map({ value throws(PaneRefusal) in try localPane(value) }) ?? own else {
+                    return ("Soltz cannot tell which pane you are in: name the pane to open it beside.", true)
+                }
+                let side = try arguments["direction"].map(Self.side) ?? .right
+                let command = arguments["command"]?.string, path = arguments["path"]?.string, address = arguments["address"]?.string
+                guard [command, path, address].compactMap(\.self).count <= 1 else { return ("open_pane takes one of command, path and address.", true) }
+                if command?.unicodeScalars.contains(where: CharacterSet.controlCharacters.contains) == true {
+                    return ("command is one line, with no control character.", true)
+                }
+                let folder = source.session.front?.folder ?? source.session.cwd
+                var file: (path: String, isFolder: Bool)?, page: URL?
+                if let path {
+                    let url = URL(filePath: (path as NSString).expandingTildeInPath, relativeTo: folder.map { URL(filePath: $0, directoryHint: .isDirectory) })
+                    let full = url.standardizedFileURL.path(percentEncoded: false)
+                    var isFolder: ObjCBool = false
+                    guard FileManager.default.fileExists(atPath: full, isDirectory: &isFolder) else { return ("No file or folder of this Mac is at \(full).", true) }
+                    file = (full, isFolder.boolValue)
+                }
+                if let address {
+                    page = WebPage.url(from: address)
+                    if page == nil { return ("address is a web address.", true) }
+                }
+                layout.activateSplitTab(source.tab.id)
+                layout.setActivePane(source.leaf.id)
+                let opened: TerminalSession, what: String
+                if let file {
+                    // As dropped from Finder (`openDropped`): a folder is an editor on it, a file one on its folder with it open.
+                    guard let editor = newEditorPane(.beside(side), from: nil, in: file.isFolder ? file.path : (file.path as NSString).deletingLastPathComponent) else {
+                        return ("Soltz could not open an editor there.", true)
+                    }
+                    if !file.isFolder { editor.editor?.open(file.path, keep: true) }
+                    (opened, what) = (editor, ", an editor on \(file.path),")
+                } else if let page {
+                    (opened, what) = (newWebPane(.beside(side), url: page), ", a page at \(page.absoluteString),")
+                } else {
+                    (opened, what) = (newLocalTerminal(.beside(side), in: folder, typing: command?.isEmpty == false ? command : nil), ", a terminal,")
+                }
+                return ("Opened pane \(opened.shortID)\(what) beside \(source.session.shortID). close_pane takes that id"
+                    + (file == nil && page == nil ? ", read_pane and send_to_pane too." : "; it is no terminal to read or type into."), false)
+            case "close_pane":
+                let session = try localPane(arguments["pane"], among: macPanes).session
+                guard session !== mine else { return ("Pane \(session.shortID) is your own.", true) }
+                close(session.id) // an editor with unsaved files asks the user first
+                return (sessions[session.id] == nil ? "Closed pane \(session.shortID)." : "Pane \(session.shortID) has unsaved files, and the user kept it open.", sessions[session.id] != nil)
+            default:
+                break
+            }
+            let session = try localPane(arguments["pane"]).session
+            if tool == "read_pane" {
+                var count = 60
+                if case .int(let lines) = arguments["lines"] { count = Int(min(max(lines, 1), 1000)) }
+                guard let text = session.terminal.readScreenText() else { return ("Pane \(session.shortID) has not been on screen yet.", true) }
+                let lines = text.split(separator: "\n", omittingEmptySubsequences: false).map { $0.replacing(/\s+$/, with: "") }
+                return (lines[..<(lines.lastIndex { !$0.isEmpty }.map { $0 + 1 } ?? 0)].suffix(count).joined(separator: "\n"), false)
+            }
+            guard session !== mine else { return ("Pane \(session.shortID) is your own.", true) }
+            // Only what prints: no escape ends the paste early or is a key of its own.
+            var text = String((arguments["text"]?.string ?? "").unicodeScalars.filter { $0 == "\n" || $0 == "\t" || !CharacterSet.controlCharacters.contains($0) })
+            guard !text.isEmpty else { return ("send_to_pane takes a pane and a text.", true) }
+            // An agent reads what is typed to it as the user's word: it is told whose this is, and where an answer goes.
+            let agent = session.agent != nil || session.front?.agent != nil
+            if agent { text = "[From the agent in Soltz pane \(mine?.shortID ?? "unknown"), not from the user. Answer it with Soltz’s send_to_pane.]\n" + text }
+            Self.type(text, into: session)
+            guard arguments["enter"] != .bool(false) else { return ("Typed into pane \(session.shortID), without Return.", false) }
+            try? await Task.sleep(for: .milliseconds(150)) // an agent takes a Return that comes with the paste for a line of it
+            session.send(Data([0x0D]))
+            return ("Typed into pane \(session.shortID) and Return pressed." + (agent ? " Its agent answers into your pane when it is done; read_pane shows how far it is." : " read_pane shows what it printed."), false)
+        } catch {
+            return (error.message + "\nlist_panes has those there are.", true)
+        }
+    }
+
     private static func json(_ pane: (session: TerminalSession, tab: SplitTab, leaf: LeafNode)) -> JSONValue {
         ["id": .string(pane.session.id), "tab": .string(pane.tab.id)]
     }
@@ -119,18 +229,27 @@ extension Workspace {
     /// Every local terminal pane in a tab, in strip order: a shell on this Mac, never a host's session (it has
     /// `args` or a saved host from before it connects), a files pane or a floating one.
     private var localPanes: [(session: TerminalSession, tab: SplitTab, leaf: LeafNode)] {
+        macPanes.filter { !$0.session.showsFiles && $0.session.web == nil && $0.session.editor == nil }
+    }
+
+    /// Every pane of this Mac in a tab: its terminals, and the editors and pages on it, which an agent lists, opens
+    /// and closes (`agentPaneCall`) and nothing reads, types into or reaches over the socket.
+    private var macPanes: [(session: TerminalSession, tab: SplitTab, leaf: LeafNode)] {
         tabs.flatMap { tab in
-            tab.root.leaves.compactMap { leaf in
-                sessions[leaf.sessionId].flatMap { $0.args == nil && $0.hostID == nil && !$0.showsFiles && $0.web == nil && $0.editor == nil ? ($0, tab, leaf) : nil }
-            }
+            tab.root.leaves.compactMap { leaf in sessions[leaf.sessionId].flatMap { $0.args == nil && $0.hostID == nil ? ($0, tab, leaf) : nil } }
         }
     }
 
-    private func localPane(_ id: JSONValue?) throws(PaneRefusal) -> (session: TerminalSession, tab: SplitTab, leaf: LeafNode) {
-        guard let id = id?.string, let pane = localPanes.first(where: { $0.session.id == id }) else {
-            throw PaneRefusal("No such pane: \(id?.string ?? "none given"). Only Soltz’s local terminal panes are.")
+    private func localPane(_ id: JSONValue?, among panes: [(session: TerminalSession, tab: SplitTab, leaf: LeafNode)]? = nil) throws(PaneRefusal)
+        -> (session: TerminalSession, tab: SplitTab, leaf: LeafNode) {
+        // Its id, or as much of it as its header shows (`TerminalSession.shortID`) or more: the one pane that begins so.
+        let key = id?.string?.lowercased() ?? ""
+        let found = (panes ?? localPanes).filter { $0.session.id.lowercased() == key || key.count >= 4 && $0.session.id.lowercased().hasPrefix(key) }
+        guard found.count == 1 else {
+            throw PaneRefusal(found.isEmpty ? "No such pane: \(id?.string ?? "none given"). Only Soltz’s local terminal panes are."
+                : "More than one pane’s id begins with \(key): give more of it, as listPanes has it.")
         }
-        return pane
+        return found[0]
     }
 
     private static func side(_ direction: JSONValue?) throws(PaneRefusal) -> SplitPosition {

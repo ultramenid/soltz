@@ -16,6 +16,9 @@ import CodeEditTextView
 /// Runs are calculated when the view's fragment is set, and cached until invalidated, and all whitespace
 /// characters are ignored.
 final class MinimapLineFragmentView: LineFragmentView {
+    /// Soltz: drawn by its own `draw(_:)`, its runs as bars, not by the picture of text its superclass keeps.
+    override var wantsUpdateLayer: Bool { false }
+
     /// A run represents a position, length, and color that we can draw.
     /// ``MinimapLineFragmentView`` class will calculate cache these when a new line fragment is set.
     struct Run {

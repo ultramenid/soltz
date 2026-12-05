@@ -71,3 +71,10 @@ private final class Heard: @unchecked Sendable { var free: Bool?; var bytes = Da
     #expect(least(10, nil) == 1.0 / 20) // without the keys
     #expect(TerminalSurface.least(now: 10, brisk: 10.2, attended: nil, display: 120) == 1.0 / 120) // scrolling
 }
+
+@MainActor @Test func aFrameWaitsForOneInFlightToLandNotForItsDrawable() {
+    #expect(TerminalSurface.due(after: 10, inFlight: []) == 10)
+    #expect(TerminalSurface.due(after: 10, inFlight: [9.99]) == 10) // one on its way: a band's buffer is free
+    #expect(TerminalSurface.due(after: 10, inFlight: [9.98, 9.99]) == 9.98 + 0.1) // two: when one lands, or the oldest is given up on
+    #expect(TerminalSurface.due(after: 10.2, inFlight: [9.98, 9.99]) == 10.2) // not before its own time
+}

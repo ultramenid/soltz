@@ -74,6 +74,7 @@ extension TextLayoutManager {
         // that
         CATransaction.begin()
         layoutLock.lock()
+        layoutPasses += 1 // Soltz
 
         let minY = max(visibleRect.minY - verticalLayoutPadding, 0)
         let maxY = max(visibleRect.maxY + verticalLayoutPadding, 0)
@@ -84,6 +85,8 @@ extension TextLayoutManager {
         var newVisibleLines: Set<TextLine.ID> = []
         var yContentAdjustment: CGFloat = 0
         var maxFoundLineWidth = maxLineWidth
+        var laidOutAny = false // Soltz: whether a line was laid out in this pass
+        var laidOut = CGRect.null // Soltz: where, down the view, the lines laid out in this pass are
 
 #if DEBUG
         var laidOutLines: Set<TextLine.ID> = []
@@ -99,6 +102,8 @@ extension TextLayoutManager {
             defer { newVisibleLines.insert(linePosition.data.id) }
 
             func fullLineLayout() {
+                laidOutAny = true
+                laidOut = laidOut.union(CGRect(x: 0, y: linePosition.yPos, width: 1, height: max(linePosition.height, 1)))
                 let (yAdjustment, wasLineHeightChanged) = layoutLine(
                     linePosition,
                     usedFragmentIDs: &usedFragmentIDs,
@@ -150,6 +155,13 @@ extension TextLayoutManager {
         // Commit the view tree changes we just made.
         layoutLock.unlock()
         CATransaction.commit()
+        // Soltz: the canvas draws what was laid out or moved; a pass that changed nothing asks for no frame. Lines only
+        // laid out, none moved or grown, ask for their own part: one outside the canvas (beyond its margins) costs no frame.
+        if !drawsLineViews, didLayoutChange || yContentAdjustment != 0 {
+            layoutView?.needsDisplay = true
+        } else if !drawsLineViews, laidOutAny, let layoutView {
+            layoutView.setNeedsDisplay(CGRect(x: layoutView.bounds.minX, y: laidOut.minY, width: layoutView.bounds.width, height: laidOut.height))
+        }
 
         if maxFoundLineWidth > maxLineWidth {
             maxLineWidth = maxFoundLineWidth
@@ -290,6 +302,7 @@ extension TextLayoutManager {
         for lineFragment: TextLineStorage<LineFragment>.TextLinePosition,
         at yPos: CGFloat
     ) {
+        guard drawsLineViews else { return } // Soltz: drawn on the canvas, no view of its own
         let fragmentRange = lineFragment.range.translate(location: line.range.location)
         let view = viewReuseQueue.getOrCreateView(forKey: lineFragment.data.id) {
             renderDelegate?.lineFragmentView(for: lineFragment.data) ?? LineFragmentView()
@@ -303,6 +316,12 @@ extension TextLayoutManager {
 
     private func updateLineViewPositions(_ position: TextLineStorage<TextLine>.TextLinePosition) -> Bool {
         let line = position.data
+        if !drawsLineViews { // Soltz: no views to move; the canvas draws each fragment where its line is now
+            for lineFragmentPosition in line.lineFragments {
+                lineFragmentPosition.data.documentRange = lineFragmentPosition.range.translate(location: position.range.location)
+            }
+            return false
+        }
         for lineFragmentPosition in line.lineFragments {
             guard let view = viewReuseQueue.getView(forKey: lineFragmentPosition.data.id) else {
                 return true

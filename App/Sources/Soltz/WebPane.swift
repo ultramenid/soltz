@@ -144,48 +144,19 @@ extension WebPage: WKNavigationDelegate, WKUIDelegate {
 struct WebPane: View {
     let session: TerminalSession
     let page: WebPage
-    /// The pane's own buttons (split, maximize, close).
-    let buttons: AnyView
     @ViewState private var typed = ""
     @FocusState private var typing: Bool
+    @Environment(Workspace.self) private var workspace
 
     var body: some View {
-        let label = session.name ?? (page.title.isEmpty ? "Web" : page.title)
         VStack(spacing: 0) {
-            HStack(spacing: 6) {
-                Label(label, systemImage: TerminalSession.webSymbol).font(Theme.chromeStrong).lineLimit(1)
-                    .frame(maxWidth: 160, alignment: .leading)
-                    .contentShape(.rect)
-                    .draggable(Dragged(kind: .pane, id: session.id)) { DragChip(title: label, systemImage: TerminalSession.webSymbol) }
-                HStack(spacing: 0) {
-                    Button("Back", systemImage: "chevron.left") { page.view.goBack() }.disabled(!page.canGoBack)
-                    Button("Forward", systemImage: "chevron.right") { page.view.goForward() }.disabled(!page.canGoForward)
-                    if page.isLoading {
-                        Button("Stop", systemImage: "xmark") { page.view.stopLoading() }
-                    } else {
-                        Button("Reload", systemImage: "arrow.clockwise") { page.view.reload() }.disabled(page.url == nil)
-                    }
-                }
-                .labelStyle(.iconOnly).buttonStyle(PaneButton())
-                TextField("Address", text: $typed, prompt: Text("Address or search"))
-                    .textFieldStyle(.plain).font(Theme.chromeRegular).lineLimit(1)
-                    .focused($typing)
-                    .onSubmit { page.go(typed) }
-                    .padding(.horizontal, 8)
-                    .frame(height: Theme.paneButton)
-                    .background(.fill.quaternary, in: .capsule)
-                buttons
-            }
-            .padding(.leading, 12)
-            .padding(.trailing, 4)
-            .frame(height: Theme.paneHeader)
+            WebHeaderCanvas(session: session, page: page, typed: $typed, typing: $typing)
             WebViewHost(view: page.view)
                 .opacity(page.url == nil ? 0 : 1)
                 .clipShape(.rect(cornerRadius: Theme.paneRadius - 8, style: .continuous))
                 .padding(.horizontal, 8)
                 .padding(.bottom, 8)
         }
-        .glassEffect(.regular, in: .rect(cornerRadius: Theme.paneRadius, style: .continuous))
         // The field shows where the page is, unless it is being typed in.
         .onChange(of: page.url, initial: true) { if !typing { typed = page.url?.absoluteString ?? "" } }
         .onChange(of: typing) { if !typing { typed = page.url?.absoluteString ?? "" } }

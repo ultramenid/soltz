@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 import AppKit
+import CodeEditTextView
 import Network
 import Observation
 import os
@@ -553,7 +554,7 @@ final class Workspace {
     @discardableResult
     func newLocalTerminal(_ placement: Placement = .tab, in folder: String? = nil, typing command: String? = nil) -> TerminalSession {
         let session = TerminalSession(title: "Local", font: font)
-        add(session, placement)
+        add(session, placement, in: folder)
         openLocal(session, in: folder, typing: command)
         return session
     }
@@ -573,8 +574,13 @@ final class Workspace {
     }
 
     /// Shows an opened (or opening) session and routes its keystrokes.
-    func add(_ session: TerminalSession, _ placement: Placement = .tab) {
+    /// `folder` is where it opens: it is in the project known there at once (`knownProject`), not listed at the end of
+    /// its host's rows until git has answered and then moved into its project's.
+    func add(_ session: TerminalSession, _ placement: Placement = .tab, in folder: String? = nil) {
         register(session)
+        if session.project == nil, session.web == nil, let folder = session.editor?.root ?? folder, !folder.isEmpty {
+            session.project = knownProject(folder, on: key(ofSession: session.id))
+        }
         place(session.id, placement)
         focusActive()
     }
@@ -899,8 +905,9 @@ final class Workspace {
         if event.window?.identifier?.rawValue == "main", event.window?.attachedSheet == nil, !(event.window?.firstResponder is NSText),
            activeSession?.editor?.takes(event) == true { return true } // not from a field being typed in: ⌥Z is a letter there
         // Typing keeps ⇧⌘ with an arrow (select to the line's end, or the text's): the menu would open a pane instead.
-        if event.modifierFlags.isSuperset(of: [.command, .shift]), let text = event.window?.firstResponder as? NSText,
-           [.leftArrow, .rightArrow, .upArrow, .downArrow].contains(event.specialKey) {
+        // The code editor's text is no NSText, so it is named too.
+        if event.modifierFlags.isSuperset(of: [.command, .shift]), let text = event.window?.firstResponder,
+           text is NSText || text is TextView, [.leftArrow, .rightArrow, .upArrow, .downArrow].contains(event.specialKey) {
             text.keyDown(with: event)
             return true
         }

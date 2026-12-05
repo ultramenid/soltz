@@ -124,6 +124,12 @@ extension Workspace {
         }
     }
 
+    /// The deepest project known on `host` (a pane's, or kept by hand) that `folder` is in: a new pane's until git says.
+    func knownProject(_ folder: String, on host: String) -> String? {
+        projects.values.filter { $0.host == host && (folder == $0.root || folder.hasPrefix($0.root == "/" ? "/" : $0.root + "/")) }
+            .max { $0.root.count < $1.root.count }?.root
+    }
+
     /// The deepest project kept by hand on `host` that `folder` is in.
     func keptFolder(_ folder: String, on host: String) -> String? {
         pinned.compactMap { projects[$0] }

@@ -116,8 +116,10 @@ class LineFoldModel: NSObject, NSTextStorageDelegate, ObservableObject {
 
         controller?.textView.emphasisManager?.addEmphases(
             [
-                Emphasis(range: firstRange, style: .standard, flash: false, inactive: false, selectInDocument: false),
-                Emphasis(range: secondRange, style: .standard, flash: false, inactive: false, selectInDocument: false),
+                Emphasis(range: firstRange, style: .outline(color: .tertiaryLabelColor), // Soltz: quiet, not find's yellow
+                          flash: false, inactive: false, selectInDocument: false),
+                Emphasis(range: secondRange, style: .outline(color: .tertiaryLabelColor),
+                          flash: false, inactive: false, selectInDocument: false),
             ],
             for: Self.emphasisId
         )
@@ -136,7 +138,7 @@ extension LineFoldModel: LineFoldPlaceholderDelegate {
     }
 
     func placeholderTextColor() -> NSColor {
-        controller?.configuration.appearance.theme.text.color.withAlphaComponent(0.35) ?? .tertiaryLabelColor
+        .secondaryLabelColor // Soltz: a system colour given an alpha keeps the appearance it was made in
     }
 
     func placeholderSelectedColor() -> NSColor {

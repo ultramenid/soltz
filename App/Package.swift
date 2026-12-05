@@ -8,6 +8,7 @@ let package = Package(
     dependencies: [
         .package(path: "../Packages/CodeEditSourceEditor"),
         .package(path: "../Packages/CodeEditTextView"),
+        .package(path: "../Packages/SoltzCanvas"),
         .package(path: "../Packages/SoltzCore"),
         .package(path: "../Packages/SoltzLanguages"),
         .package(path: "../Packages/SoltzFilesUI"),
@@ -24,6 +25,7 @@ let package = Package(
             dependencies: [
                 .product(name: "CodeEditSourceEditor", package: "CodeEditSourceEditor"),
                 .product(name: "CodeEditTextView", package: "CodeEditTextView"),
+                .product(name: "SoltzCanvas", package: "SoltzCanvas"),
                 .product(name: "SoltzCore", package: "SoltzCore"),
                 .product(name: "SoltzLanguages", package: "SoltzLanguages"),
                 .product(name: "SoltzFilesUI", package: "SoltzFilesUI"),

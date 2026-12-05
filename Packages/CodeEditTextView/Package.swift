@@ -5,7 +5,7 @@ import PackageDescription
 
 let package = Package(
     name: "CodeEditTextView",
-    platforms: [.macOS(.v13)],
+    platforms: [.macOS("27.0")], // Soltz: SoltzCanvas's, which it draws on
     products: [
         // A Fast, Efficient text view for code.
         .library(
@@ -19,6 +19,8 @@ let package = Package(
             url: "https://github.com/ChimeHQ/TextStory",
             from: "0.9.0"
         ),
+        // Soltz: the GPU canvas it draws on
+        .package(path: "../SoltzCanvas"),
         // Useful data structures
         .package(
             url: "https://github.com/apple/swift-collections.git",
@@ -32,8 +34,17 @@ let package = Package(
             dependencies: [
                 "TextStory",
                 .product(name: "Collections", package: "swift-collections"),
-                "CodeEditTextViewObjC"
+                "CodeEditTextViewObjC",
+                .product(name: "SoltzCanvas", package: "SoltzCanvas"),
             ]
+        ),
+
+        // Soltz: the canvas mode's tests (TextView+Canvas.swift)
+        .testTarget(
+            name: "CodeEditTextViewTests",
+            dependencies: ["CodeEditTextView", .product(name: "SoltzCanvas", package: "SoltzCanvas")],
+            // shortcut: with Command Line Tools only, Swift Testing's macro plugin is not passed to the compiler unaided.
+            swiftSettings: [.unsafeFlags(["-plugin-path", "/Library/Developer/CommandLineTools/usr/lib/swift/host/plugins/testing"])]
         ),
 
         // ObjC addons

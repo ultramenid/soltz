@@ -60,37 +60,37 @@ struct WebdavTarget: Equatable {
 /// Editor state for one host: the record being edited plus what the form keeps beside it.
 /// Rules from upstream `ConnectionForm.tsx`, `SerialConnectionForm.tsx`, `PortKnockPanel.tsx`,
 /// `ProxyFields.tsx` and `utils/connectionType.ts`.
-struct HostForm {
-    static let types: [ConnectionType] = [.ssh, .serial, .ftp, .webdav, .web]
-    static let proxyModes: [ProxyMode] = [.direct, .system, .socks5, .http, .https]
-    static let baudRates: [UInt32] = [300, 1200, 2400, 4800, 9600, 19200, 38400, 57600, 115_200, 230_400, 460_800, 921_600]
+public struct HostForm {
+    public static let types: [ConnectionType] = [.ssh, .serial, .ftp, .webdav, .web]
+    public static let proxyModes: [ProxyMode] = [.direct, .system, .socks5, .http, .https]
+    public static let baudRates: [UInt32] = [300, 1200, 2400, 4800, 9600, 19200, 38400, 57600, 115_200, 230_400, 460_800, 921_600]
     static let maxKnockSteps = 16
     static let knockDefaults = (delayMs: 200, settleMs: 500)
 
     /// The record being edited. Editing mutates it in place, so unknown JSON fields survive.
-    var connection: Connection
-    let isNew: Bool
-    var tagsText: String
-    var webdavURL: String
-    var customBaud: Bool
+    public var connection: Connection
+    public let isNew: Bool
+    public var tagsText: String
+    public var webdavURL: String
+    public var customBaud: Bool
     /// Log in with a key (a keychain key, or a key file) instead of the password, as New host's switch.
-    var useKey: Bool
+    public var useKey: Bool
     /// Secrets typed this session; nil means untouched.
-    var password: String?
+    public var password: String?
     /// The text of the key file chosen this session, and the file's name to show.
-    var privateKey: String?
-    var keyFileName: String?
-    var passphrase: String?
-    var proxyPassword: String?
+    public var privateKey: String?
+    public var keyFileName: String?
+    public var passphrase: String?
+    public var proxyPassword: String?
     // shortcut: the stored knock sequence is not loaded (no secret-store access here), so steps
     // start empty and replace it only once edited; add a secret loader to show it.
     var knockSteps: [KnockStep] = [] { didSet { knockEdited = true } }
     private(set) var knockEdited = false
     private let hadPortKnock: Bool
     /// The host is stored with a key file's text of its own.
-    let hadInlineKey: Bool
+    public let hadInlineKey: Bool
 
-    init(_ connection: Connection, isNew: Bool) {
+    public init(_ connection: Connection, isNew: Bool) {
         self.connection = connection
         self.isNew = isNew
         tagsText = connection.tags.joined(separator: ", ")
@@ -103,7 +103,7 @@ struct HostForm {
 
     // MARK: Fields with upstream side effects
 
-    var type: ConnectionType {
+    public var type: ConnectionType {
         get { connection.connectionType }
         set {
             let previous = connection.connectionType
@@ -119,7 +119,7 @@ struct HostForm {
     }
 
     /// SSH accepts `user@host[:port]` and splits it.
-    var host: String {
+    public var host: String {
         get { connection.host }
         set {
             guard type == .ssh, let match = newValue.trimmingCharacters(in: .whitespaces)
@@ -134,13 +134,13 @@ struct HostForm {
     }
 
     /// Empty in the field means "use the type's default port".
-    var port: UInt16? {
+    public var port: UInt16? {
         get { connection.port == 0 ? nil : connection.port }
         set { connection.port = newValue ?? 0 }
     }
 
     /// Toggling HTTPS flips a default port to the other scheme's.
-    var webSecure: Bool {
+    public var webSecure: Bool {
         get { connection.webSecure }
         set {
             if connection.port == Self.webDefaultPort(!newValue) { connection.port = Self.webDefaultPort(newValue) }
@@ -148,13 +148,13 @@ struct HostForm {
         }
     }
 
-    var anonymous: Bool {
+    public var anonymous: Bool {
         get { connection.username == "anonymous" }
         set { connection.username = newValue ? "anonymous" : "" }
     }
 
     /// Picking a keychain key drops a key file chosen this session.
-    var keyID: String? {
+    public var keyID: String? {
         get { connection.keyID }
         set {
             connection.keyID = newValue
@@ -163,7 +163,7 @@ struct HostForm {
     }
 
     /// nil inherits the global proxy.
-    var proxyMode: ProxyMode? {
+    public var proxyMode: ProxyMode? {
         get { connection.proxy?.mode }
         set {
             if let newValue, connection.proxy != nil {
@@ -174,9 +174,9 @@ struct HostForm {
         }
     }
 
-    var proxyIsCustom: Bool { proxyMode.map { [.socks5, .http, .https].contains($0) } ?? false }
+    public var proxyIsCustom: Bool { proxyMode.map { [.socks5, .http, .https].contains($0) } ?? false }
 
-    static func defaultProxyPort(_ mode: ProxyMode?) -> UInt16 {
+    public static func defaultProxyPort(_ mode: ProxyMode?) -> UInt16 {
         switch mode {
         case .socks5: 1080
         case .http: 8080
@@ -185,7 +185,7 @@ struct HostForm {
     }
 
     /// Non-optional view of `proxy` for field bindings; only shown once a mode is set.
-    var proxy: ProxyOverride {
+    public var proxy: ProxyOverride {
         get { connection.proxy ?? make(["mode": .string(ProxyMode.direct.rawValue)]) }
         set { connection.proxy = newValue }
     }
@@ -196,7 +196,7 @@ struct HostForm {
         set { connection.portKnock = newValue }
     }
 
-    var baudPreset: UInt32? {
+    public var baudPreset: UInt32? {
         get { customBaud ? nil : connection.serialBaud ?? 115_200 }
         set {
             customBaud = newValue == nil
@@ -204,13 +204,33 @@ struct HostForm {
         }
     }
 
+    // MARK: What the editor says beside its fields (HostEditor's words, for the canvas card)
+
+    /// Under the Server URL: plain http, or an address that is not one.
+    public var webdavWarning: String? {
+        if let target = webdavTarget {
+            return target.secure ? nil : "Not encrypted: your password is sent in the clear. Use https:// if the server supports it."
+        }
+        return webdavURL.trimmingCharacters(in: .whitespaces).isEmpty ? nil
+            : "Enter an http:// or https:// address, without a username, password, ? or #."
+    }
+
+    /// Under the Proxy Host: a proxy of its own with no host.
+    public var proxyWarning: String? {
+        guard proxyIsCustom, (connection.proxy?.host ?? "").trimmingCharacters(in: .whitespaces).isEmpty else { return nil }
+        return "Proxy is set to \(HostEditor.title(proxy.mode)) but has no host."
+    }
+
+    /// The Port field's prompt: the type's own port.
+    public var portPrompt: String { String(type == .web ? Self.webDefaultPort(webSecure) : HostRules.defaultPort(type)) }
+
     // MARK: Validation
 
     var webdavTarget: WebdavTarget? { Self.parseWebdavURL(webdavURL) }
 
     /// Upstream `canSave`: the one required field per type, and New host's "a key login has a key". Ports are clamped
     /// as typed, so always valid.
-    var missingRequired: String? {
+    public var missingRequired: String? {
         switch type {
         case .serial: (connection.serialPort ?? "").trimmingCharacters(in: .whitespaces).isEmpty ? "Enter a serial port." : nil
         case .webdav: webdavTarget == nil ? "Enter a valid server URL." : nil
@@ -251,7 +271,7 @@ struct HostForm {
 
     /// The record and secrets to hand back. Fields the chosen type's upstream form does not submit
     /// are reset to their defaults, as Rust `merge_form_into_connection` does; unknown keys stay.
-    func finalized(identities: [Identity]) -> (Connection, HostSecrets) {
+    public func finalized(identities: [Identity]) -> (Connection, HostSecrets) {
         var c = connection
         var secrets = HostSecrets()
         c.name = Self.trimmedOrNil(c.name)
@@ -365,7 +385,7 @@ struct HostForm {
 
     // MARK: Helpers
 
-    static func webDefaultPort(_ secure: Bool) -> UInt16 { secure ? 443 : 80 }
+    public static func webDefaultPort(_ secure: Bool) -> UInt16 { secure ? 443 : 80 }
 
     static func trimmedOrNil(_ text: String?) -> String? {
         text.flatMap { $0.trimmingCharacters(in: .whitespacesAndNewlines) }.flatMap { $0.isEmpty ? nil : $0 }

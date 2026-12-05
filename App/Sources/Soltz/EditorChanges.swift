@@ -172,11 +172,6 @@ struct FileDiff: Sendable {
     }
 
     /// A line as the editor would colour it, its changed words on `word`.
-    static func text(_ side: Side, _ line: Int, theme: EditorTheme, font: NSFont, word: NSColor) -> AttributedString {
-        Self.text(side.lines[line], side.marks.indices.contains(line) ? side.marks[line] : [], theme: theme, font: font,
-                  words: side.words[line] ?? [], word: word)
-    }
-
     static func text(_ line: String, _ marks: [Mark], theme: EditorTheme, font: NSFont, words: [NSRange] = [], word: NSColor = .clear) -> AttributedString {
         AttributedString(drawn(line, marks, theme: theme, font: font, words: words, word: word))
     }
@@ -196,6 +191,9 @@ struct FileDiff: Sendable {
 /// old text at the left and the new at the right, as Zed's split diff has them. Only the changes and a few lines
 /// round them show; the arrows at an end of such a run show more of the file. Long lines wrap in their column, and
 /// the two sides of a row are as tall as the taller.
+///
+/// The rows are drawn on the GPU canvas (`ChangesCanvas`): as a SwiftUI stack, a scroll's every step laid its rows out
+/// again, some 1,500 ms of CPU in two seconds; as an AppKit table of a view a line, some 650.
 struct EditorChanges: View {
     let page: EditorPage
     @Environment(\.colorScheme) private var scheme
@@ -208,48 +206,40 @@ struct EditorChanges: View {
         if paths.isEmpty {
             Text("No changes since the last commit.").font(Theme.chromeRegular).foregroundStyle(.secondary)
         } else {
-            let font = EditorPalette.font(page.font), theme = EditorPalette.theme(dark: scheme == .dark)
             VStack(spacing: 0) { // one view: two would each be given the pane's height
-            if !page.comments.isEmpty { commentBar }
-            ScrollViewReader { reader in
-                ScrollView {
-                    LazyVStack(alignment: .leading, spacing: 0) {
-                        ForEach(paths, id: \.self) { path in
-                            header(path).id(path)
-                            if !folded.contains(path) {
-                                if let diff = page.diffs[path] {
-                                    if diff.rows.isEmpty { note("No text changes to show.") }
-                                    // Rows of every file are in the one stack: each is known by its file too.
-                                    ForEach(Array(diff.shown.rangeView), id: \.lowerBound) { run in
-                                        // Too narrow for two columns, it is one: of each change the old lines, then the new.
-                                        ForEach(narrow ? FileDiff.unified(diff.rows, run).map { Line(path: path, index: $0.index, old: $0.old) }
-                                                    : run.map { Line(path: path, index: $0) }) { line in
-                                            let index = line.index
-                                            DiffRow(diff: diff, index: index, run: run, font: font, theme: theme, only: line.old,
-                                                    comment: { page.comment(on: path, line: $0) }) { above in
-                                                page.reveal(path, beside: index, above: above)
-                                            }
-                                            if line.old != true, let new = diff.rows[index].new {
-                                                ForEach(page.comments.filter { $0.path == path && $0.line == new }) { CommentRow(page: page, id: $0.id) }
-                                            }
-                                        }
-                                        Rectangle().fill(.separator).frame(height: 1).padding(.vertical, 3)
-                                    }
-                                    .id(path + "\0rows")
-                                } else {
-                                    note("Reading the changes…").task { await page.loadDiff(path) }
-                                }
-                            }
-                        }
-                    }
-                    .padding(.vertical, 4)
-                }
-                // The file that was shown is where the changes open.
-                .onAppear { page.current.map { reader.scrollTo($0, anchor: .top) } }
-                .onGeometryChange(for: Bool.self) { $0.size.width < FileDiff.split } action: { narrow = $0 }
-            }
+                if !page.comments.isEmpty { commentBar }
+                ChangesCanvas(page: page, items: items(paths), diffs: page.diffs, font: EditorPalette.font(page.font),
+                              lineHeight: page.font.lineHeight, dark: scheme == .dark, folded: $folded)
+                    .onGeometryChange(for: Bool.self) { $0.size.width < FileDiff.split } action: { narrow = $0 }
             }
         }
+    }
+
+    /// The rows in order: each file's name, then its runs of rows, each run with a rule under it, and a comment under
+    /// the new line it is on.
+    private func items(_ paths: [String]) -> [DiffItem] {
+        var said: [String: [UUID]] = [:]
+        for comment in page.comments { said["\(comment.path)\0\(comment.line)", default: []].append(comment.id) }
+        var items: [DiffItem] = []
+        for path in paths {
+            items.append(.header(path))
+            guard !folded.contains(path) else { continue }
+            guard let diff = page.diffs[path] else {
+                items.append(.note(path, loading: true))
+                continue
+            }
+            if diff.rows.isEmpty { items.append(.note(path, loading: false)) }
+            for run in diff.shown.rangeView {
+                // Too narrow for two columns, it is one: of each change the old lines, then the new.
+                let lines: [(index: Int, old: Bool?)] = narrow ? FileDiff.unified(diff.rows, run).map { ($0.index, $0.old) } : run.map { ($0, nil) }
+                for line in lines {
+                    items.append(.line(path, line.index, old: line.old))
+                    if line.old != true, let new = diff.rows[line.index].new { items += (said["\(path)\0\(new)"] ?? []).map(DiffItem.comment) }
+                }
+                items.append(.rule(path, run.lowerBound))
+            }
+        }
+        return items
     }
 
     /// The comments waiting, and the way to the agent with them.
@@ -265,135 +255,16 @@ struct EditorChanges: View {
         .padding(.horizontal, 8)
         .frame(height: 30)
     }
-
-    private struct Line: Identifiable {
-        let path: String
-        let index: Int
-        /// In one column: the row's old line alone, or its new. Nil is the row whole, side by side.
-        var old: Bool?
-        var id: String { "\(path)\0\(index)\0\(old.map { $0 ? "old" : "new" } ?? "")" }
-    }
-
-    private func note(_ text: String) -> some View {
-        Text(text).font(Theme.chromeRegular).foregroundStyle(.secondary).padding(.horizontal, 26).padding(.vertical, 6)
-    }
-
-    /// A file's name with its folder, how many lines came and went, and the way to the file itself.
-    private func header(_ path: String) -> some View {
-        let relative = EditorPane.relative(path, to: page.root) as NSString, diff = page.diffs[path], isFolded = folded.contains(path)
-        return HStack(spacing: 6) {
-            Button(isFolded ? "Show" : "Hide", systemImage: isFolded ? "chevron.right" : "chevron.down") {
-                if folded.remove(path) == nil { folded.insert(path) }
-            }
-            .labelStyle(.iconOnly).buttonStyle(.plain).font(.system(size: 8, weight: .semibold)).foregroundStyle(.secondary).frame(width: 14)
-            Text(relative.lastPathComponent).font(Theme.bodyStrong).foregroundStyle(page.changes?[path]?.color ?? .primary).lineLimit(1)
-            Text(relative.deletingLastPathComponent).font(Theme.body).foregroundStyle(.secondary).lineLimit(1).truncationMode(.head)
-            Spacer(minLength: 4)
-            if let diff {
-                Text("+\(diff.added)").foregroundStyle(.green)
-                Text("−\(diff.removed)").foregroundStyle(.red)
-            }
-            if page.changes?[path] != .deleted {
-                Button("Open File") { page.open(path, keep: true) }.buttonStyle(Pill(height: 20, font: Theme.chrome))
-            }
-        }
-        .font(Theme.body.monospacedDigit())
-        .padding(.horizontal, 6)
-        .frame(height: 30)
-        .contentShape(.rect)
-    }
 }
 
-/// A row of a diff: the old line and the new, each with its number, on red and green where they differ.
-private struct DiffRow: View {
-    let diff: FileDiff
-    let index: Int
-    /// The run of rows in sight this one is in: at its ends are the arrows to more of the file.
-    let run: Range<Int>
-    let font: NSFont
-    let theme: EditorTheme
-    /// One side alone, for the diff in one column: the old line, or the new.
-    var only: Bool?
-    /// A click on a new line's number begins a comment on it.
-    let comment: (_ line: Int) -> Void
-    let reveal: (_ above: Bool) -> Void
-    /// The pointer has moved over it: its text can be selected. Text that can be takes five times a plain one's time
-    /// to lay out, and with every row's so a scroll's step was 20 to 57 ms. A row that only passes under a pointer
-    /// standing still, in a scroll, stays plain.
-    @ViewState private var touched = false
-
-    var body: some View {
-        let row = diff.rows[index]
-        Group {
-            if let only {
-                side(only ? diff.old : diff.new, only ? row.old : row.new, row.changed, only ? .red : .green, commented: !only)
-                    .fixedSize(horizontal: false, vertical: true)
-            } else {
-                HStack(alignment: .top, spacing: 0) {
-                    side(diff.old, row.old, row.changed, .red)
-                    Rectangle().fill(.separator).frame(width: 1)
-                    side(diff.new, row.new, row.changed, .green, commented: true)
-                }
-                .fixedSize(horizontal: false, vertical: true)
-            }
-        }
-        .onContinuousHover { if case .active = $0, !touched, NSApp.currentEvent?.type != .scrollWheel { touched = true } }
-    }
-
-    private func side(_ side: FileDiff.Side, _ line: Int?, _ changed: Bool, _ color: Color, commented: Bool = false) -> some View {
-        let digits = CGFloat(String(max(diff.old.lines.count, diff.new.lines.count)).count)
-        let above = index == run.lowerBound && index > 0, below = index == run.upperBound - 1 && index < diff.rows.count - 1
-        return HStack(alignment: .top, spacing: 0) {
-            Color.clear.frame(width: 18, height: font.pointSize * 1.3).overlay {
-                if above || below {
-                    Button(above ? "Show More Above" : "Show More Below", systemImage: above ? "arrow.up.to.line" : "arrow.down.to.line") { reveal(above) }
-                        .labelStyle(.iconOnly).buttonStyle(.plain).font(.system(size: 8, weight: .semibold)).foregroundStyle(.secondary)
-                }
-            }
-            Text(line.map { "\($0 + 1)" } ?? "").font(Font(font)).foregroundStyle(changed && line != nil ? .secondary : .tertiary)
-                .frame(width: digits * font.maximumAdvancement.width, alignment: .trailing)
-                .contentShape(.rect)
-                .onTapGesture { if commented, let line { comment(line) } }
-                .help(commented && line != nil ? "Comment on this line for the agent" : "")
-            if let line {
-                let text = Text(FileDiff.text(side, line, theme: theme, font: font, word: NSColor(color).withAlphaComponent(0.35)))
-                Group { if touched { text.textSelection(.enabled) } else { text } }
-                    .padding(.horizontal, 8)
-                    .frame(maxWidth: .infinity, alignment: .leading)
-            } else {
-                Color.clear.frame(maxWidth: .infinity)
-            }
-        }
-        .frame(maxHeight: .infinity, alignment: .top)
-        // A line taken out or put in is on its colour; the side that has no line for it is filled, faintly.
-        .background(changed ? (line == nil ? AnyShapeStyle(.fill.quaternary) : AnyShapeStyle(color.opacity(0.16))) : AnyShapeStyle(.clear))
-        .overlay(alignment: .leading) { if changed, line != nil { Rectangle().fill(color.opacity(0.7)).frame(width: 2) } }
-    }
-}
-
-/// A comment being written under the line it is on, in the new text's column.
-private struct CommentRow: View {
-    let page: EditorPage
-    let id: UUID
-    @FocusState private var typing: Bool
-
-    var body: some View {
-        if let index = page.comments.firstIndex(where: { $0.id == id }) {
-            HStack(spacing: 6) {
-                Image(systemName: "text.bubble").font(Theme.chromeRegular).foregroundStyle(.secondary)
-                TextField("Comment", text: Binding(get: { page.comments.first { $0.id == id }?.text ?? "" },
-                                                   set: { text in page.comments.firstIndex { $0.id == id }.map { page.comments[$0].text = text } }),
-                          prompt: Text("Say what the agent should change here"), axis: .vertical)
-                    .textFieldStyle(.plain).font(Theme.body).focused($typing)
-                Button("Remove", systemImage: "xmark") { page.comments.removeAll { $0.id == id } }
-                    .labelStyle(.iconOnly).buttonStyle(PaneButton())
-            }
-            .padding(.horizontal, 10)
-            .padding(.vertical, 5)
-            .background(.fill.quaternary, in: .rect(cornerRadius: 8, style: .continuous))
-            .padding(.horizontal, 26)
-            .padding(.vertical, 3)
-            .onAppear { if page.comments[index].text.isEmpty { typing = true } }
-        }
-    }
+/// A row of the Changes tab.
+enum DiffItem: Hashable {
+    case header(String)
+    /// A file's diff being read (`loadDiffs`), or one with no text to show.
+    case note(String, loading: Bool)
+    /// A row of a file's diff: both its sides, or in one column its old line alone or its new.
+    case line(String, Int, old: Bool?)
+    case comment(UUID)
+    /// The rule under a run of rows, by where the run begins.
+    case rule(String, Int)
 }

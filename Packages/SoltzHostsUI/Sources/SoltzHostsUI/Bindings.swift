@@ -47,7 +47,7 @@ extension Binding {
 }
 
 /// The digits typed, clamped to `range`; nil when there are none.
-func clampedDigits<T: FixedWidthInteger & UnsignedInteger>(_ text: String, _ range: ClosedRange<T>) -> T? {
+public func clampedDigits<T: FixedWidthInteger & UnsignedInteger>(_ text: String, _ range: ClosedRange<T>) -> T? {
     let digits = text.filter { $0.isASCII && $0.isNumber }
     guard !digits.isEmpty else { return nil }
     let value = UInt64(digits.prefix(18)) ?? .max

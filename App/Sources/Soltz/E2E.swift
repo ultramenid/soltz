@@ -2,6 +2,7 @@
 import AppKit
 import Darwin
 import Foundation
+import SoltzCanvas
 import SoltzCore
 import SoltzFilesUI
 import SoltzKeychainUI
@@ -296,13 +297,53 @@ enum E2E {
         // A files pane's "Edit With" › Soltz Editor: an editor of the host beside it, the file open in it once connected.
         workspace.duplicate(primary, .tab, files: true)
         if let filesPane = workspace.activeSession, filesPane !== primary, filesPane.showsFiles {
-            workspace.edit([file], from: filesPane)
+            // As the user does: the row's menu, Edit With › Soltz Editor (the menu is SwiftUI's, in an NSHostingMenu).
+            func canvases(_ view: NSView) -> [CanvasView] { ((view as? CanvasView).map { [$0] } ?? []) + view.subviews.flatMap(canvases) }
+            var found: (CanvasView, ListElement, Int)?
+            _ = await wait(15) {
+                found = NSApp.windows.compactMap(\.contentView).flatMap(canvases).lazy.compactMap { canvas in
+                    (canvas.root as? ListElement).flatMap { list in
+                        (0..<list.rowCount).first { list.typeSelectLabel($0) == "edit-me.swift" }.map { (canvas, list, $0) }
+                    }
+                }.first
+                return found != nil
+            }
+            var picked = false
+            if let (canvas, list, row) = found, let window = canvas.window,
+               let event = NSEvent.mouseEvent(with: .rightMouseDown, location: canvas.convert(CGPoint(x: list.rect(ofRow: row).midX, y: list.rect(ofRow: row).midY), to: nil),
+                                              modifierFlags: [], timestamp: 0, windowNumber: window.windowNumber, context: nil, eventNumber: 0, clickCount: 1, pressure: 1),
+               let menu = canvas.menu(for: event) {
+                menu.update()
+                if let with = menu.items.first(where: { $0.title == "Edit With" })?.submenu {
+                    with.update()
+                    if let index = with.items.firstIndex(where: { $0.title == "Soltz Editor" }) { with.performActionForItem(at: index); picked = true }
+                }
+                NotificationCenter.default.post(name: NSMenu.didEndTrackingNotification, object: menu)
+            }
+            if !picked { workspace.edit([file], from: filesPane) }
+            check("the files pane's row menu has Edit With › Soltz Editor", picked, picked ? "" : found == nil ? "no row" : "no item")
             let beside = workspace.activeSession
             let shown = await wait(20) { beside?.editor?.tabs.contains(file) == true && beside?.editor?.current == file }
             check("a host's file from its files pane's Edit With › Soltz Editor opens in an editor of that host beside the pane",
                   beside !== filesPane && beside?.args != nil && beside?.editor != nil && shown
+                      && workspace.fileProviders[beside?.id ?? ""] != nil // read over its connection: this host is this Mac, whose own files have the path too
                       && workspace.layout.root?.sessionIds == [filesPane.id, beside?.id ?? ""],
                   "tabs \(beside?.editor?.tabs ?? []), panes \(workspace.layout.root?.leaves.count ?? 0)")
+            // Closing a host's pane beside another: what the main thread does meanwhile is what the pane left
+            // gliding to its full size waits for. A local shell's, for comparison.
+            if let editorPane = beside, editorPane !== filesPane {
+                await Snapshot.pace("closing a host's editor pane beside its files pane") { workspace.close(editorPane.id) }
+            }
+            workspace.duplicate(filesPane, .right, files: true)
+            if let second = workspace.activeSession, second !== filesPane, await wait(15, until: { second.isAttached }) {
+                try? await Task.sleep(for: .seconds(1))
+                await Snapshot.pace("closing a host's files pane beside another") { workspace.close(second.id) }
+            }
+            let local = workspace.newLocalTerminal(.right)
+            if await wait(10, until: { local.isAttached }) {
+                try? await Task.sleep(for: .seconds(1))
+                await Snapshot.pace("closing a local terminal pane beside a files pane") { workspace.close(local.id) }
+            }
             workspace.layout.splitTabs.first { $0.root.sessionIds.contains(filesPane.id) }.map { workspace.closeTab($0.id) }
         } else {
             check("a files pane opens from an SSH session", false, "")
@@ -932,11 +973,7 @@ enum E2E {
         return session.screenLines.last { $0.hasPrefix(marker) }.map { String($0.dropFirst(marker.count)) }
     }
 
-    /// Every table in the app's windows (the panes are SwiftUI `Table`s).
-    private static func tables() -> [NSTableView] {
-        func walk(_ view: NSView) -> [NSTableView] { ((view as? NSTableView).map { [$0] } ?? []) + view.subviews.flatMap(walk) }
-        return NSApp.windows.compactMap(\.contentView).flatMap(walk)
-    }
+    private static func tables() -> [ShownList] { ShownList.all() }
 
     private static func wait(_ seconds: Double = 4, until done: () -> Bool) async -> Bool {
         let deadline = Date().addingTimeInterval(seconds)

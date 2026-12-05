@@ -81,13 +81,13 @@ public class GutterView: NSView {
         }
     }
 
-    private weak var textView: TextView?
+    weak var textView: TextView? // Soltz: internal, for GutterView+Canvas.swift
     private weak var delegate: GutterViewDelegate?
-    private var maxLineNumberWidth: CGFloat = 0
+    var maxLineNumberWidth: CGFloat = 0 // Soltz: internal, for GutterView+Canvas.swift
     /// The maximum number of digits found for a line number.
     private var maxLineLength: Int = 0
 
-    private var fontLineHeight = 1.0
+    var fontLineHeight = 1.0 // Soltz: internal, for GutterView+Canvas.swift
 
     private func updateFontLineHeight() {
         let string = NSAttributedString(string: "0", attributes: [.font: font])
@@ -103,8 +103,14 @@ public class GutterView: NSView {
     /// The view that draws the fold decoration in the gutter.
     var foldingRibbon: LineFoldRibbonView
 
+    /// Soltz: the canvas the gutter is drawn on (`GutterView+Canvas.swift`; nil with `TextCanvas.isOn` off), and
+    /// its line numbers as laid out, by number, colour and font.
+    var canvas: GutterCanvasView?
+    var placement: CanvasPlacement?
+    var numberLines: [String: (line: CTLine, width: CGFloat, ascent: CGFloat)] = [:]
+
     /// Syntax helper for determining the required space for the folding ribbon.
-    private var foldingRibbonWidth: CGFloat {
+    var foldingRibbonWidth: CGFloat { // Soltz: internal, for GutterView+Canvas.swift
         if foldingRibbon.isHidden {
             0.0
         } else {
@@ -170,6 +176,7 @@ public class GutterView: NSView {
         layer?.masksToBounds = true
 
         addSubview(foldingRibbon)
+        setUpCanvas() // Soltz: drawn on the canvas (GutterView+Canvas.swift)
 
         NotificationCenter.default.addObserver(
             forName: TextSelectionManager.selectionChangedNotification,
@@ -314,9 +321,21 @@ public class GutterView: NSView {
         context.restoreGState()
     }
 
+    // Soltz: the folds' chevrons show while the pointer is over the gutter, as Xcode's and Zed's do.
+    override public func updateTrackingAreas() {
+        super.updateTrackingAreas()
+        trackingAreas.forEach(removeTrackingArea)
+        addTrackingArea(NSTrackingArea(rect: .zero, options: [.mouseEnteredAndExited, .activeInKeyWindow, .inVisibleRect],
+                                       owner: self))
+    }
+
+    override public func mouseEntered(with _: NSEvent) { foldingRibbon.gutterHovered = true }
+    override public func mouseExited(with _: NSEvent) { foldingRibbon.gutterHovered = false }
+
     override public func setNeedsDisplay(_ invalidRect: NSRect) {
         updateWidthIfNeeded()
         super.setNeedsDisplay(invalidRect)
+        if canvas != nil { followScrollSoon() } // Soltz: drawn with the text's canvas; only a new place is its own
     }
 
     override public func draw(_ dirtyRect: NSRect) {

@@ -155,7 +155,14 @@ extension SourceEditorConfiguration {
             // fills it dark; a clear background is none, so what is behind the editor shows (Soltz's glass).
             controller.textView.enclosingScrollView?.drawsBackground = useThemeBackground && theme.background.alphaComponent > 0
 
-            controller.gutterView.textColor = theme.text.color.withAlphaComponent(0.35)
+            // Soltz: the theme's colour at 0.35 in each appearance; given an alpha once, it kept the one it was made in,
+            // and the numbers stayed a dark appearance's white in the light.
+            let numbers = theme.text.color
+            controller.gutterView.textColor = NSColor(name: nil) { appearance in
+                var resolved = numbers
+                appearance.performAsCurrentDrawingAppearance { resolved = numbers.usingColorSpace(.extendedSRGB) ?? numbers }
+                return resolved.withAlphaComponent(0.35)
+            }
             controller.gutterView.selectedLineTextColor = theme.text.color
             controller.gutterView.selectedLineColor = if useThemeBackground {
                 theme.lineHighlight

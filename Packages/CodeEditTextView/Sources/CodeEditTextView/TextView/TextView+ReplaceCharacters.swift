@@ -20,6 +20,11 @@ extension TextView {
         skipUpdateSelection: Bool = false
     ) {
         guard isEditable else { return }
+        // Soltz: what is typed at several cursors is one step to undo, all of them at once; grouped by mutation it
+        // went back one cursor at a time. (Not inside a group someone else holds: ending it would end theirs.)
+        let grouping = ranges.count > 1 && _undoManager?.isGrouping == false
+        if grouping { _undoManager?.beginUndoGrouping() }
+        defer { if grouping { _undoManager?.endUndoGrouping() } }
         NotificationCenter.default.post(name: Self.textWillChangeNotification, object: self)
         textStorage.beginEditing()
 

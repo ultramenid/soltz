@@ -256,6 +256,11 @@ open class TextView: NSView, NSTextContent {
 
     // MARK: - Private Properties
 
+    /// Soltz: the canvas the view is drawn on (`TextView+Canvas.swift`); nil where a test turned `TextCanvas.isOn` off.
+    var textCanvas: TextCanvasView?
+    /// Soltz: when and where the canvas draws (`CanvasPlacement`).
+    var canvasPlacement: CanvasPlacement?
+
     var isFirstResponder: Bool = false
 
     /// When dragging to create a selection, these enable us to scroll the view as the user drags outside the view's
@@ -349,6 +354,7 @@ open class TextView: NSView, NSTextContent {
         selectionManager.useSystemCursor = useSystemCursor
 
         layoutManager.attachments.setUpSelectionListener(for: selectionManager)
+        setUpCanvas() // Soltz: drawn on the canvas (TextView+Canvas.swift)
 
         _undoManager = CEUndoManager(textView: self)
 

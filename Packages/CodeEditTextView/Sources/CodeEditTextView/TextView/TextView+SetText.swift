@@ -27,6 +27,8 @@ extension TextView {
         subviews.forEach { view in
             view.removeFromSuperview()
         }
+        // Soltz: the canvas the text is drawn on is the view's own, not a line's: it stays.
+        if let textCanvas { addSubview(textCanvas, positioned: .below, relativeTo: nil) }
 
         textStorage.addAttributes(typingAttributes, range: documentRange)
         layoutManager.textStorage = textStorage

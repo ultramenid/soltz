@@ -36,8 +36,10 @@ extension Workspace {
 extension FilesStyle {
     /// The file panes and the transfers card in the app's type, metrics and motion.
     @MainActor static var soltz: FilesStyle {
-        FilesStyle(row: Theme.chromeRegular, detail: Theme.caption, title: Theme.bodyStrong, cardRadius: Theme.paneRadius,
-                   gap: Theme.paneGap, fieldHeight: Theme.buttonHeight, fieldRadius: Theme.rowPill / 2 - 4, motion: Theme.motion)
+        var style = FilesStyle(row: Theme.chromeRegular, detail: Theme.caption, title: Theme.bodyStrong, cardRadius: Theme.paneRadius,
+                               gap: Theme.paneGap, fieldHeight: Theme.buttonHeight, fieldRadius: Theme.rowPill / 2 - 4, motion: Theme.motion)
+        style.glass = false // the pane's card is `PaneCard`'s
+        return style
     }
 }
 
@@ -47,8 +49,6 @@ extension FilesStyle {
 /// two files panes copies from one host to the other. Every copy goes through the app's queue (the transfers card).
 struct FilesPane: View {
     let session: TerminalSession
-    /// The pane's own buttons (split, maximize, close), after its menu.
-    let buttons: AnyView
     @Environment(Workspace.self) private var workspace
     @ViewState private var reload = 0
 
@@ -60,20 +60,13 @@ struct FilesPane: View {
             if offline {
                 // The card a pane is, empty: the pane's state (connecting, disconnected, ended) shows over it.
                 VStack(spacing: 0) {
-                    HStack {
-                        title
-                        Spacer()
-                        buttons
-                    }
-                    .padding(.leading, 14).padding(.trailing, 10).padding(.top, 10)
+                    offlineHeader
                     Color.clear
                 }
-                .glassEffect(.regular, in: .rect(cornerRadius: Theme.paneRadius, style: .continuous))
                 .transition(.opacity)
             } else {
                 let host = workspace.fileProvider(for: session.id), queue = workspace.transfers
-                FilePaneView(provider: host, path: $session.filesPath, reloadID: reload, source: AnyView(title),
-                             accessory: AnyView(buttons.padding(.trailing, -6)), // as far from the card's edge as a terminal's
+                FilePaneView(provider: host, path: $session.filesPath, reloadID: reload,
                              transferTitle: { $0 == 1 ? "Download" : "Download \($0) Items" },
                              onTransfer: { queue.enqueue($0, from: host, to: workspace.localFiles, into: Workspace.downloads) },
                              onEdit: { items, app in
@@ -82,18 +75,26 @@ struct FilesPane: View {
                              onEditor: { workspace.edit($0.map(\.path), from: session) },
                              onReceive: { items, source, folder in
                                  queue.enqueue(items, from: source, to: host, into: folder) { reload += 1 }
-                             })
+                             },
+                             cards: .soltz) // its Search and Permissions popups: cards on the canvas
+                    // Its header on the canvas has the title and the pane's buttons from here (`FilesHeaderBridge`).
+                    .environment(\.filesHeaderParts, FilesHeaderBridge.parts(session, workspace))
                     .transition(.opacity)
             }
         }
         .animation(Theme.motion, value: offline)
     }
 
-    private var title: some View {
+    /// The offline card's header: its title and buttons 14 in, 10 from the end, a row of 20 from 10 down (where the
+    /// SwiftUI row had them), around the canvas header's own 12 and 4 in its 30.
+    private var offlineHeader: some View {
         let label = workspace.fileLabel(session)
-        return Label(label, systemImage: TerminalSession.filesSymbol).font(Theme.chromeStrong).lineLimit(1)
-            .help("\(label) · SFTP")
-            // The pane's handle, as a terminal's header is.
-            .draggable(Dragged(kind: .pane, id: session.id)) { DragChip(title: label, systemImage: TerminalSession.filesSymbol) }
+        let floating = workspace.floating.contains(session.id)
+        return HeaderCanvas(shows: HeaderShows(lead: .icon(TerminalSession.filesSymbol), title: label, chip: TerminalSession.filesSymbol,
+                                               floating: floating, isSplit: !floating && workspace.layout.root?.isSplit == true,
+                                               maximized: workspace.layout.maximizedPaneId != nil, help: "\(label) · SFTP"),
+                            hidden: false, session: session, workspace: workspace)
+            .frame(height: Theme.paneHeader)
+            .padding(.leading, 2).padding(.trailing, 6).padding(.top, 5)
     }
 }

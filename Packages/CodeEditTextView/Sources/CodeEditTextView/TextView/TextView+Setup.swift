@@ -45,7 +45,8 @@ extension TextView {
         NotificationCenter.default.addObserver(
             forName: NSView.boundsDidChangeNotification,
             object: scrollView.contentView,
-            queue: .main
+            // Soltz: on the canvas, at once: the canvas follows the scroll in the same frame.
+            queue: TextCanvas.isOn ? nil : .main
         ) { [weak self] _ in
             self?.updatedViewport(self?.visibleRect ?? .zero)
         }

@@ -95,10 +95,14 @@ private struct TransferRow: View {
 extension View {
     /// Shows the queue's conflict prompts one at a time: Finder's replace sheet with Stop, Skip and Replace
     /// (Merge for a folder onto a folder) and "Apply to All" while more of the same batch waits.
-    public func transferConflicts(_ queue: TransferQueue) -> some View {
+    /// `card`, when given, is the prompt instead of the package's own (the app's, on its canvas), given the conflict and
+    /// what answers it.
+    public func transferConflicts(_ queue: TransferQueue,
+                                  card: ((TransferQueue.PendingConflict, @escaping (ConflictResolution) -> Void) -> AnyView)? = nil) -> some View {
         // Dismissal only ever comes from the sheet's buttons, which answer the prompt themselves.
         sheet(item: Binding(get: { queue.conflicts.first }, set: { _ in })) { pending in
-            ConflictSheet(pending: pending) { queue.resolveConflict(pending.id, $0) }
+            let resolve = { (answer: ConflictResolution) in queue.resolveConflict(pending.id, answer) }
+            if let card { card(pending, resolve) } else { ConflictSheet(pending: pending, resolve: resolve) }
         }
     }
 }
@@ -113,7 +117,8 @@ private struct ConflictSheet: View {
         let merge = conflict.source.isDir && conflict.destinationIsDir
         VStack(alignment: .leading, spacing: 16) {
             HStack(alignment: .top, spacing: 14) {
-                Image(nsImage: conflict.source.icon).resizable().frame(width: 48, height: 48)
+                // The app's own, as an alert has: a file's icon is its type's, which is the logo of whatever app opens that type.
+                Image(nsImage: NSApp.applicationIconImage).resizable().frame(width: 48, height: 48)
                 VStack(alignment: .leading, spacing: 6) {
                     Text("An item named “\(conflict.source.name)” already exists in this location.").font(.headline)
                     Text(merge ? "Merging keeps what is there and replaces files with the same names."
@@ -141,4 +146,9 @@ private struct ConflictSheet: View {
         .presentationBackground(.clear)
         .interactiveDismissDisabled()
     }
+}
+
+extension TransferQueue.Transfer {
+    /// The row's route and state as the card says it (`FileRules.transferLine`), for a card drawn elsewhere.
+    public var line: String { FileRules.transferLine(self) }
 }

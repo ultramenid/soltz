@@ -8,7 +8,7 @@ Swift packages in `Packages/`.
 - **Sidebar** (`HomeView`): a tree. Groups are folders of hosts; each host holds its open tabs as a folder holds
   files (`Workspace.sessionRows(of:)`): one row a tab, and a tab of several panes shows its icon as a stack of
   cards (`Theme.stackMost`). Both close and open from their chevron, and from a click on their row; a host's row
-  shows its tab as well. A host's chevron lies over its row, not in it (`HostRowView`): in the row a click on it
+  shows its tab as well. A host's chevron lies over its row, not in it (`SidebarCanvas`: a region of its own over the row): in the row a click on it
   would be the row's too, and close what it opened. A closed host stands for the session in it that has the keys:
   the pill is on its row (`mark`), and that session stays the selection though it is among no rows.
   A row has one tap gesture, and tells a second click by the event's count (`NSApp.currentEvent?.clickCount`): no
@@ -38,13 +38,13 @@ Swift packages in `Packages/`.
   `Session.run`). ⌘S saves (File › Save); a file this Mac has is
   written in place, so it keeps its mode and a link stays a link. Closing a pane or tab with unsaved files asks
   (`letsUnsavedGo`). Binary and non-UTF-8 files are not opened: writing them back would change them.
-  - **The tree is Zed's project panel** (`EditorTreeRow`): each file's icon by its kind, in system symbols
+  - **The tree is Zed's project panel** (`EditorTreeCanvas`, drawn on the GPU canvas: see "The GPU interface"): each file's icon by its kind, in system symbols
     (`FileIcon`: a whole name, then its ending; folders by what they are called), no chevron. A name is in its git
     colour, Zed's One Dark and One Light (`GitChange.color`), with the letter at the row's end; a folder has the most
     telling change under it (conflict, then a file taken out, an edit, a new one: `rank`). What git leaves out is
     grey (`ignored`, `git ls-files --ignored --directory`), an unchanged name muted. A guide runs down each open
     folder; the file shown is outlined in the tint. ⌥-click opens a file beside the one shown.
-  - **The editor's buttons are along its bottom** (`EditorBar`), as Zed's status bar: the files, the branch and
+  - **The editor's buttons are along its bottom** (`EditorBarCanvas`), as Zed's status bar: the files, the branch and
     the lines changed, as the sidebar's project has them (`LineCount`; a click shows the Changes view) at the left, the file's language, Preview and Wrap at the
     right. The header has the pane's own buttons only.
   - **The bar's branch switches branches** (`EditorPage.askBranch`, `switchBranch`, `parseBranches`): a click lists
@@ -53,7 +53,7 @@ Swift packages in `Packages/`.
     switches nothing and the bar says so. Then all is read again (`refresh`): an open file takes the branch's text,
     one with edits keeps them, and the sidebar's project has the branch (`switched`). A remote's branch is not
     listed: it is checked out in a terminal first.
-  - **Its files are tabs** (`EditorPage.tabs`, `EditorTabs`), as Zed's and VS Code's are: a file opened by one click
+  - **Its files are tabs** (`EditorPage.tabs`, `EditorTabsCanvas`), as Zed's and VS Code's are: a file opened by one click
     is only looked at (`passing`, its name in italics) and the next one takes its tab; typing in it or a second click
     keeps it. A dot is edits not saved, where the pointer finds the button that closes. ⌘W closes the file shown, then
     the pane; the tab used before shows (`used`). ⌥⌘ with an arrow goes to the tab on that side.
@@ -64,12 +64,26 @@ Swift packages in `Packages/`.
     another hand wrote. `loading` keeps such a read from marking the file edited.
   - **Its tabs come back at launch** (`SavedWorkspace.Pane.opened`, `shown`; `EditorPage.reopening`, read by `start`),
     quietly: the keys stay where they were. A tab dragged along the strip takes the place of the one whose middle
-    the pointer passed (`move`, `EditorTabs.frames`): a gesture of the strip's own, not a system drag, which a
+    the pointer passed (`move`, `EditorTabsCanvas`): a gesture of the strip's own, not a system drag, which a
     pane's `PaneDrop` would take.
   - **Its text is the terminal's** (`EditorPalette.font`, `SoltzTerminalModel.plainFont`, `TerminalFonts.plain`): the
     font Settings names or the built-in one, at the terminal's size and line height, and drawn without font smoothing
     as the terminal draws (`LineFragmentRenderer.draw`: smoothed, the same font reads heavier). A change in Settings
     reaches the editors open (`Workspace.font`).
+  - **A line is drawn once and kept** (`LineFragmentView.updateLayer`, `stale`): AppKit asked every line's layer on
+    screen to display again for each step of a scroll, though none had changed (16,000 draws in two seconds); the
+    picture is drawn again only when the line is laid out, invalidated, or its scale or appearance change. And text is
+    coloured a screen's height ahead of what is seen, in blocks of 8192 characters (`VisibleRangeProvider.ahead`):
+    coloured as it came in, each step asked tree-sitter for the line it brought, some 2 ms whatever its length, and the
+    line was laid out and drawn twice. The two took the editor's scroll from 2 s of CPU in 2 s to some 0.6. ⌘D
+    scrolls as little as brings the next one in.
+  - **Code folds as Xcode's and Zed's do** (`LineFoldRibbonView+Draw.swift`): a chevron by a fold's first line while
+    the pointer is over the gutter (`GutterView.mouseEntered`), a collapsed one's always, and a hairline down the fold
+    under the pointer; a click folds it to a pill on the canvas (`LineFoldPlaceholder.paint`). Not CodeEdit's ribbon of
+    nested grey bars, nor its brackets lit in find's yellow, nor a timer at 60 a second for a fade: at rest it draws
+    nothing. The gutter's numbers are a colour made per appearance (`SourceEditorConfiguration+Appearance`): one given
+    an alpha once kept the appearance it was made in, and the light one's numbers were a dark appearance's white.
+    `editor-folds.png`, `editor-folds-light.png` and `editor-folded.png` are the captures.
   - **A line's view is placed by the editor alone** (`LineFragmentView.init`: no constraints of its autoresizing
     mask): with them, each line placed in a scroll changed the Auto Layout engine SwiftUI hosts the editor in, and
     SwiftUI measured the whole editor again, every line's view with it, for each step. And the minimap, which is
@@ -77,9 +91,17 @@ Swift packages in `Packages/`.
   - **A pane's content says its own size** (`ClickObserving.sizeThatFits`: the room it is given). Unanswered,
     SwiftUI asks Auto Layout what the whole pane would fit in each time the SwiftUI inside it changes anything,
     which is each step of a scroll in an editor, a file list or a page: a sixth of the step's time.
-  - **A diff's line can be selected once the pointer has moved over it** (`DiffRow.touched`): SwiftUI lays out text
-    that can be selected in five times a plain one's time, and with every row's so a step of the Changes view's
-    scroll was 20 to 57 ms. A line drawn by a view of its own each (`CodeText`) was slower still there.
+  - **What scrolls is drawn on the GPU canvas** (`EditorTreeCanvas`, `EditorFindCanvas`, `ChangesCanvas`, SoltzFilesUI's
+    `FileCanvas`; see "The GPU interface"): only the rows in view are painted, in one draw. A SwiftUI lazy stack or
+    `List` laid its rows out again for each step of a scroll (0.8 to 1.6 s of CPU for two seconds of it), and the
+    AppKit tables after it about twice the canvas's. Where an AppKit view must stay, it is clipped to its bounds
+    (`clipsToBounds`): since macOS 14 a view is not, and as a clip view scrolls AppKit marks every unclipped view in it
+    for display again (`NSViewHierarchyInvalidateVisibleRect`). A comment being written is the system's text
+    view laid over its row (`ChangesCommentText`), its card, icon, prompt and Remove drawn on the canvas; a new one
+    takes the keys, and its row grows as it is typed in.
+  - **A diff's line is selected as text where it is pressed** (`ChangesCanvasView.mouseDown`, `beginSelection`): a text
+    view is put over that side of that row for the click, so a drag, a double click and ⌘C work; it follows a scroll
+    while it holds a selection, and goes when empty on a scroll, when its row leaves sight or its file's text changes.
   - **Files are in sight side by side** (`EditorPage.columns`, the editor's own splits): a tab's menu has Open to the
     Side and Show Alone, ⌘\ puts the file used before beside the one shown and ⇧⌘\ shows that one alone. They share
     the width; `current` is the one with the keys (a click in it, `attend`), and a tab shown takes its place. A file
@@ -88,9 +110,11 @@ Swift packages in `Packages/`.
   - **Prose wraps and code does not** (`OpenFile.wrapsItself`: Markdown and plain text), until ⌥Z or the bar's
     button says for the pane (`EditorPage.wraps`). The editor's keys are taken in `Workspace.handleKey`
     (`EditorPage.takes`), in no menu: a menu's key is taken from every other pane too, and ⌥Z is a letter there.
-  - **A Markdown file is shown as it reads** (⇧⌘V, the eye; `MarkdownPreview.swift`): Foundation reads it
+  - **A Markdown file is shown as it reads** (⇧⌘V, the eye; `MarkdownCanvas.swift`): Foundation reads it
     (`AttributedString(markdown:)`, GitHub's tables and struck text) and `Markdown.blocks` makes its blocks of it,
-    drawn in SwiftUI on the glass: no web view. Tasks' boxes, code coloured by its fence's language, pictures of this
+    drawn on the GPU canvas a row a block, read and coloured once per text and appearance: no web view. A press on a
+    block's text lays a text view of it over the block for selecting, as the Changes view does; a wide code block
+    scrolls sideways under the fingers. Tasks' boxes, code coloured by its fence's language, pictures of this
     Mac and the web (a host's are not fetched); a link to a file beside it opens that file here.
   - **The Changes view** (`EditorChanges.swift`, `FileDiff`; the count in the bar, while files are changed): every changed
     file under its name, old text at the left and new at the right, as Zed's split diff. One `git diff -U1000000 HEAD`
@@ -98,7 +122,9 @@ Swift packages in `Packages/`.
     `step`) with nothing asked again. Lines taken out stand beside the lines put in their place and are compared word
     by word (`FileDiff.words`); narrower than `FileDiff.split` the two columns are one, of each change the old lines
     then the new (`FileDiff.unified`); both sides are coloured by the editor's queries (`CodeLanguage.captures(in:)`). Rows
-    of all files are in one lazy stack: a row's id has its file in it, or the second file's rows come out blank.
+    of all files are one list on the canvas (`ChangesCanvas`, `DiffItem`: a header, a line, a comment, a rule), each
+    line's text laid out once a width, every file's diff read as the view opens or is refreshed (`loadDiffs`): read as
+    its row came in sight, a file grew under the fingers and the list was made again mid-scroll.
   - **Text is found in the folder's files in the Find view** (⇧⌘F, the bar's magnifier; `EditorFind`,
     `EditorFindView`, `EditorPage.find`), in the file's place as the Changes view is, as Zed's project search: the
     text over what was found, each file under its name with the lines that have it and two round each
@@ -109,14 +135,23 @@ Swift packages in `Packages/`.
     none. What was found stays while the file is back in sight. ⌘F in a file is the text view's own find.
     Its lines, and the names here and in the quick open, are drawn as the terminal draws (`CodeText`: its font, its
     line height, no font smoothing; SwiftUI's `Text` is always smoothed, and reads heavier).
-  - **A file is opened by its name** (⌘P, the bar's second button; `EditorSearch`, `EditorSearchField`,
-    `EditorSearchResults`): typed in the bar, the files git lists (`ls-files`, what it leaves out left out) in a
+  - **A file is opened by its name** (⌘P, the bar's second button; `EditorSearch`, `EditorFieldStrip`,
+    `EditorSearchResultsCanvas`): typed in the bar, the files git lists (`ls-files`, what it leaves out left out) in a
     card over it, the nearest name first (`matching`).
   - **⌘D selects the next place the selected text is** (`EditorPage.selectingNext`): a cursor takes its word first,
-    each press one more cursor to type at. Only with the keys in the text; from any other pane ⌘D splits.
+    each press one more cursor to type at; a run begun at a cursor finds whole words only, as VS Code's. Only with the
+    keys in the text (`typingView`); from any other pane ⌘D splits. Its companions are VS Code's, in `takes`: ⌘U takes
+    the last ⌘D back (`nextSteps`), ⇧⌘L selects every place (`selectingAll`), ⌥⌘↑ and ⌥⌘↓ add a cursor on the line
+    above or below, Escape leaves one cursor, and ⌥-click adds one or takes one away (`TextView+Mouse.swift`; ⌥-drag
+    is still a box). What is typed, deleted, cut or pasted at several cursors is one step to undo
+    (`replaceCharacters(in:with:)`, `insertMultipleString`), cursors that meet are one (`mergeSelections`), the
+    filters that indent and close brackets are one cursor's and are left out with several (`shouldApplyMutation`),
+    copy with several selections writes them a line each, and a paste of as many lines as cursors gives each its line.
+    Cut or copy with nothing selected takes the line. ⇧⌘ with an arrow selects to the line's end in the editor as in a
+    field (`handleKey`), not a new pane.
   - **A new file is a text with no file yet** (`newFile`, `OpenFile.untitled`: its path is a name only; the "+"
     after the tabs, ⌥ for a file by name): plain, in a tab, never written to `workspace.json`. ⌘S asks its name in
-    the bar (`naming`, `EditorNameField`, `saveNew`): a new file of the folder, its parts plain names (`isNewName`),
+    the bar (`naming`, `EditorFieldStrip`, `saveNew`): a new file of the folder, its parts plain names (`isNewName`),
     made only where nothing is (`stat`, `createFile`), then saved as any file is.
   `editor.png`, `editor-changes.png`, `editor-markdown.png`, `editor-preview.png`, `editor-search.png` and
   `editor-find.png` are the captures.
@@ -179,7 +214,7 @@ Swift packages in `Packages/`.
   SwiftUI `Menu` cannot be opened by code). A text field keeps ⇧⌘ with an arrow for its selection (`handleKey`).
   ⌘1 to ⌘8 show that tab of the strip, ⌘9 the last (`Workspace.selectTab(number:)`, Window › Show Tab).
 - **Find in a terminal's history** (⌘F, Edit › Find, in place of the system's): a glass capsule over the pane's top
-  right (`FindBar`, `TerminalSession.find`). It finds as typed, newest first, through the scrollback and the screen
+  right (`FindBarCanvas`: the field the system's, over the canvas; `TerminalSession.find`). It finds as typed, newest first, through the scrollback and the screen
   (libghostty-vt's own search, `VTSearch`); Return and ⌘G go on up, ⇧Return and ⇧⌘G back down, Escape closes. The
   match is the terminal's selection, so it is seen and copied as one. `find.png` is the capture.
 - **When a drag does nothing, read what it did**: `log show --last 10m --predicate 'subsystem == "app.soltz"'`
@@ -207,7 +242,7 @@ Swift packages in `Packages/`.
   A shell's bell with no agent in it (no mark, none in front) is none. No test run asks to notify
   (`Workspace.notify` is nil there, and a test's own).
 - **What a new pane or tab is to be is asked one way everywhere** (`NewPane.swift`, `Workspace.newChoices`,
-  `NewItems`): the strip's "+" (a tab), a pane's two split buttons (a pane at its right, or below), a host's and a
+  `newTabMenu`): the strip's "+" (a tab; its press opens the menu, as ⇧⌘+ does), a pane's two split buttons (a pane at its right, or below), a host's and a
   project's "+" in the sidebar, and ⇧⌘+ (`newTabMenu`, the same choices as an AppKit menu). The answer is a kind, in
   the place asked from, that machine and that folder: on This Mac a terminal, an editor, a page (no agent: one
   is typed in a terminal); on a host its terminal, an editor and its files, over a session it has connected. Asked
@@ -218,12 +253,14 @@ Swift packages in `Packages/`.
 - **A host's file opens in the editor from its files pane** (Edit With › Soltz Editor, `Workspace.edit(_:from:)`): in an
   editor of that host open on a folder it is in, else a new one beside the pane on the pane's folder, which opens it
   once connected (`duplicate(…, opening:)`, `EditorPage.reopening`).
-- **A host's tabs are grouped by project** (`Projects.swift`, `Project`, `ProjectRowView`, `HomeView.arrange`): a
+- **A host's tabs are grouped by project** (`Projects.swift`, `Project`, `SidebarCanvas`, `HomeView.arrange`): a
   project is a git repository's folder on a machine, This Mac or a host, and under its host it is a folder of the
   tabs in it, with its branch and the lines changed at its right, as Zed counts them (`git diff --numstat HEAD`, `parseLines`; files where only new files changed); tabs in no repository follow, as before. It is
   found by asking git where each pane is (`Workspace.refreshProject`: an editor's folder, a local shell's process in
   front, else the shell's own word; `TerminalSession.project`), when a pane gets the keys, when its shell moves, when
-  its agent stops and when the app comes to the front, not twice in five seconds. One kept by hand stays with no tab
+  its agent stops and when the app comes to the front, not twice in five seconds. A new pane is in the project known where it
+  opens from the start (`knownProject`, in `add(_:_:in:)`), so its row does not come in at the end of its host's and
+  then move into the project's when git answers. One kept by hand stays with no tab
   in it (its menu's Keep in Sidebar, and Remove from Sidebar; This Mac's menu has Add Project…; `Workspace.pinned`, in UserDefaults as the
   closed rows are). One kept by hand may be a folder in no repository (`isRepository` false, a folder's icon, no
   branch or count): a pane in no repository is in the kept folder it is in (`keptFolder`). A project's menu is the work there: a terminal, an editor, its changes, a page on a port.
@@ -241,7 +278,7 @@ Swift packages in `Packages/`.
     Mac only: a host's port is not reachable without a forward. A port the system gave out itself (49152 and up,
     `parsePorts`) is none: an agent listens on one for its own tools. A number in the header is `Text(verbatim:)`:
     in a key of words it is grouped as the region writes thousands, and a port read `:53.750`.
-- **The agents that need the user are listed over the hosts** (`Workspace.needing`, `told`, `NeedsYou` in
+- **The agents that need the user are listed over the hosts** (`Workspace.needing`, `told`, the Needs You rows of `SidebarCanvas` in
   `HomeView`): the tree is in the order of places, this is in the order of who waits. It is the panes of
   `noticed`, one asking before one that stopped, the longest waiting first, each with what its agent said; a click
   shows the pane, and Window › Show Next Agent (⇧⌘U, `showNeeding`) the first of them. A pane leaves it as it leaves
@@ -251,11 +288,17 @@ Swift packages in `Packages/`.
   click on its sidebar row, or Rename in the row's menu, turns the title into a field (`Workspace.renaming`). The
   name is this Mac's (`workspace.json`), shown on the row, the tab and the pane; a blank one gives the session back
   the title its shell sets.
+- **A terminal pane's header has its id before its title** (`TerminalSession.shortID`, `PaneHeaderCanvas`): the first four
+  letters of the session's id, the pane's for good (`workspace.json` keeps the id), for the user to say to an agent.
+  The panes' socket takes it for the pane (`Workspace.localPane`: the id whole, or four letters and more that begin
+  one local pane's alone), so it reaches no more than the whole id does.
 - **A shell's own title is called by its folder** (`TerminalSession.titleFolder`, `Workspace.label(of:)`):
   `user@host:~/a/b` is `b` on the row, the tab and the pane; a remote one's tab has its host before it, as a files
   tab has. Any other title is shown as it is.
 - **Tabs that do not fit the strip shorten their titles first** (`Theme.tabTitle`, `tabTitleShort`; the tab shown
-  keeps its full title), then scroll, fading at an end tabs are hidden beyond (`BottomBar.hidden`, `Theme.tabFade`).
+  keeps its full title), then scroll, fading at an end tabs are hidden beyond (`TabStripCanvas`, `Theme.tabFade`), and have their full
+  titles back whenever those fit the room the bar's row leaves the strip (`TabStripRow`: the row's width less what
+  the rest of it takes at its least; SwiftUI's proposals to the strip were its own width again as often as the room).
   The strip has the bar's width before the empty end has it (`layoutPriority`).
 - **A floated pane** (`Workspace.float`, `floating`, `FloatingPanes`) is out of its tab, in a small card over the
   corner of the main panel whatever tab is on screen, its session live and still listed under its host. Its button,
@@ -294,11 +337,11 @@ Rules:
 - **Popups are sheets with `.glassSheet()`** (`Theme.swift`). Do not give a sheet its own background: glass inside a
   sheet's window renders as a flat grey panel. `SheetCards` makes every SwiftUI sheet clear and the main window draws
   the card under it (`SheetCard`). Alerts and confirmation dialogs stay the system's, but anything that asks for typing is a card
-  (`GroupSheet`), not an alert with a text field. The system's grey panel and dimming are hidden as they are
+  (`GroupSheetCanvas`), not an alert with a text field. The system's grey panel and dimming are hidden as they are
   created (see `SheetCards.init`); hiding them any later flickers. The dimming a popup has is ours: it fades in and
   out with the card.
 - **A popup's title is in the card** (`Theme.title`, top left), not a navigation or title bar. No new windows:
-  Settings is a card too (`SettingsSheet`).
+  Settings is a card too (`SettingsSheetCanvas`).
 - **Type and spacing come from `Theme`** (`title`, `body`, `chrome`, `caption`, the card and sheet metrics). Do not
   write font sizes or paddings inline when a `Theme` value exists.
 - **Buttons**: `Pill` for capsule buttons; `Pill(prominent: true)` for the one main action (Connect, Done, "+").
@@ -317,6 +360,9 @@ Rules:
   to do per frame is kept to moving and fading layers:
   - What holds a terminal or a file list arrives by fading only (`Theme.paneArrival`): a scale gave the AppKit view
     a new size on every frame.
+  - A pane's glass card is `PaneCard`'s, round its content, never in it: an editor's, a page's and a files pane's
+    content keeps its size while the pane glides (`ClickObserving`), and a card inside it waited, then jumped to the
+    new size. `files-closing-beside.png` is the film.
   - A terminal keeps its size while its pane glides (maximize, split, close) and takes the new one when the pane
     has stood still (`ClickObserving.Host.setFrameSize`). So it does while a divider or the window's edge is
     dragged (`SoltzTerminalView.Host.setFrameSize`), and that one is not for the frames: a shell draws its prompt
@@ -328,7 +374,7 @@ Rules:
     is given its first size all the same (`Host.setFrameSize`): a shell started in a pane not yet seen, as in a
     tab reopened at launch, prints for that grid. For none, zsh's first prompt stood rows down once the tab was
     shown.
-  - Text does not change weight or colour inside an animation (`.animation(nil, value:)`, as on `TabChip`): SwiftUI
+  - Text does not change weight or colour inside an animation (`.animation(nil, value:)`): SwiftUI
     draws such text again on the CPU for every frame and waits on the window server each time.
   - Nothing animates for as long as a state lasts (the agent's mark breathed once, in Core Animation, and cost the
     window server a third of a core while it did), and the system's slide of a sheet is skipped (`SheetCards.init`): the sheet is clear, so only the wait was seen.
@@ -336,8 +382,11 @@ Rules:
     copied (`TerminalSurface.shine`, `TerminalRenderer.shine`: the view draws frames for as long as it crosses and
     none after), and one bounce of an agent's mark as it starts or stops asking (`AgentMark`). Neither under Reduce
     Motion.
-- **Form inputs**: a grouped `Form`'s own rows (`TextField("Label", text:, prompt:)`): label left, value typed at
-  the right, no box. Never `.roundedBorder`: it paints a black box on the glass.
+- **Form inputs**: a card's form is the canvas's (`CanvasForm`, `CardCanvas`): its rows, labels and controls drawn,
+  each field a borderless system text field over its row (`cardField`, a secure one for a secret): label left, value
+  typed at the right, no box. A form taller than its card scrolls between the title and the Pills
+  (`FormScroller`), and brings a field into sight as it takes the keys. Never SwiftUI's `.roundedBorder`: it paints a
+  black box on the glass.
 - **Text boxes** (`TextEditor`): `.scrollContentBackground(.hidden)` plus `.background(.fill.quaternary, in: ...)`.
 
 - **Terminal text is read on glass**, which is lighter than the dark palette's background: dimmed text keeps three
@@ -379,7 +428,7 @@ passes, how many of the events came in time and how late, the CPU the app used a
 core meanwhile, and the CPU of the two seconds after, which is next to none: nothing a scroll starts goes on once it
 is over. The events have a trackpad's phases, but for the editor's text and the file list: an AppKit scroll view
 follows a gesture by itself, off the queue, and takes only events without. A pass is under a frame and the events
-all come, late by a few ms; a terminal's pass is two frames (it waits for its drawable). Passes of 20 ms and more,
+all come, late by a few ms. Passes of 20 ms and more,
 and events left over, are a scroll that lags. Every other window's work is in the window server's number, and the
 passes vary with it: run it twice.
 
@@ -433,6 +482,85 @@ match through a rule it does not know. A file with no grammar here is coloured a
   (`TreeSitterState.injectedLanguagesFrom`): unresolved, every rule matched and a script was each language at once.
   A name is found as people write it (`CodeLanguage.named`: `ts`, `shell`). `editor-web.png` is the capture.
 
+## The GPU interface
+
+The interface is drawn on GPU canvases, one a surface (`Packages/SoltzCanvas`; `docs/gpu-interface.md` is the plan and
+the rules a surface passed before it replaced the old one: every suite, captures read as before in dark and light within
+half a point and a few percent of ink, every feature checked, the scroll measured lower). Every surface below replaced its
+SwiftUI or AppKit view, which is gone; each has a smoke check (`canvas…` in `Smoke*Canvas.swift`) that uses it as a user
+does. For two seconds of scrolling, old against canvas, on a quiet machine (the window server at some 40% at rest):
+- **Lists**: the editor's tree (`EditorTreeCanvas`), the Files pane (SoltzFilesUI's `FileCanvas`), the Find view
+  (`EditorFindCanvas`) and the Changes view (`ChangesCanvas`), half the CPU of the AppKit lists, every event taken; the
+  sidebar (`SidebarCanvas`), 287–308 ms of CPU against 637–658, the window server level; the strip of tabs
+  (`TabStripCanvas`), 203–276 against 920–1276. They draw rows 300 points beyond what is in sight and a scroll moves the
+  drawn picture (`ListElement.overscan`; `SOLTZ_OVERSCAN=0` turns it off): a third of the frames.
+- **The Markdown preview** (`MarkdownCanvas`): 275–282 ms of CPU against 1009–1063, the window server at 41–44% against
+  51–52, and no event later than 21 ms against 139 (SwiftUI re-parsed the file and re-coloured each code block as it
+  scrolled into view).
+- **The editor's text** (`TextCanvas` in CodeEditTextView, the gutter's in CodeEditSourceEditor): drawn 300 points beyond
+  what is in sight and placed again only near that edge; 503–541 ms of CPU against 592–616 with every event taken (the
+  line views took 130–149 of 240), the window server level. The line views remain for the minimap and the carried
+  package's own API. What is in sight is the clip view's (`canvasVisible`, `GutterView.canvasSight`), not AppKit's
+  `visibleRect`: while a rubber band held the clip view past the top or the end that was empty one pass in two, and the canvases
+  were placed at no height and back, the text blinking out and the numbers squashed (`SOLTZ_BOUNCE=1 … --snapshot`
+  checks it and films `bounce.png`). The gutter retries its first placement three passes at most: unbounded, an editor
+  in a tab not shown took a core.
+- **The chrome**: the panes' headers (`PaneHeaderCanvas`, `WebHeaderCanvas`, `FilesHeaderCanvas`, SoltzFilesUI's
+  `FileHeaderCanvas`), the editor's bar and tabs (`EditorBarCanvas`, `EditorTabsCanvas`), the editor's fields (`EditorFieldStrip`: the Find view's top and its note, the bar's quick open and a new file's name; the system's text field over the canvas), the terminal's find bar
+  (`FindBarCanvas`) and the transfers card (`TransfersCanvas`, a frame at most every 50 ms and none for a tick that
+  changes no pixel). A pane maximizing keeps the main thread busy 105 ms of its half second against 263.
+- **Popups** (`CardCanvas`: the system's sheet kept for its modality, a clear canvas in it, the system's text fields
+  over its rows, Pills for the actions): Settings, New host, Log in, Unlock, the New/Rename Group card, Edit host of every
+  kind (`EditHostCard` for SSH, `HostEditorCard` for the rest, its form scrolling: opening busy 107–128 ms against 219–229,
+  its first pass 45–71 against 122–159), the copy conflict (`ConflictCanvas`, handed to SoltzFilesUI's
+  `transferConflicts(_:card:)`), the Files pane's Search Subfolders… and Permissions… (`FilesCardsCanvas`, handed to
+  `FilePaneView` as `cards`), and the quick open's list. A card opening: 122 ms busy against 209, its first pass 61
+  against 115.
+- **What is left of the window's chrome** (`ChromeCanvas`: `PaneStateCanvas`, `EmptyHintCanvas`, `NewTabCanvas`,
+  `StatusCanvas`, `MinimizedCapsuleCanvas`, `HomeFooterCanvas`, `Spinner`): a pane's connecting or ended capsule (its spinner 8 frames a
+  second, only while its pane is seen), the empty window's hint, the strip's "+" and the session's status, a minimized
+  pane's capsule and the sidebar's footer. Nothing of it draws at rest.
+Still SwiftUI or AppKit: the window, the glass, menus, alerts and panels (the system's, on purpose), web pages
+(WebKit), and the terminal (its own Metal renderer, `Packages/SoltzRender`). SoltzHostsUI's `HostEditor` remains for its own `HostsView`, which the app does not show.
+
+- **Frames are paced to the window server** (`CanvasView`): a frame owed is drawn at the next tick of a display link
+  pinned to 60 a second, running only while frames are owed (nothing at rest), the first after a pause at once, two at
+  most in flight, none waiting in `nextDrawable` on the main thread. Unpaced, the canvases presented some 80 a second,
+  unevenly, and the window server paid 8 points more for frames it never showed; a link at the display's 120 was no
+  better. A frame is never drawn sooner than a 60th after the last (a link stopped at its first idle tick let the next
+  ask draw at once, one frame for each of the scroll's 120 events: the cap held only on paper). ProMotion: while the
+  user drives a canvas (a trackpad's scroll and its momentum, a drag) it may ask for the display's rate
+  (`CanvasView.maxRate`, `SOLTZ_CANVAS_HZ`: unset 60, empty the display's, a number that), but on the app's glass the
+  window server shows at most 60 a second whatever is drawn, and 120 only made the gaps uneven and cost it 4–6 points;
+  60 is the default. `displayNow()` is not paced (the editor's text follows AppKit's scroll with it).
+- **Colours**: in Display P3 (`CanvasColor` converts through it; the layer is P3), each resolved once per appearance
+  and kept (`ResolvedColors`: converting every semantic colour on every call was most of a frame's paint). Text that
+  was SwiftUI's on the glass is drawn at `CanvasInk.swiftUI(...)` of its colour's strength, and a coloured mark at
+  `CanvasInk.onGlass(...)` (the glass's vibrancy brightens SwiftUI's colours there; measured from the captures,
+  `CanvasInkTests`). A system colour given an alpha (`withAlphaComponent`) is frozen in the appearance it was made in:
+  make such colours in paint, or as a dynamic colour.
+- **Text in a row advances by `TextLayout.advance(scale:)`**, its width rounded up to the pixel as SwiftUI places one
+  Text after another; `size` (rounded to the point) is for boxes. Advanced by `size`, a bar drifted half a point a word.
+
+- **The toolkit**: `CanvasRenderer` (Metal, one instanced draw call a frame in order: rounded rectangles by their
+  distance field with a border, glyphs from a mask atlas or a colour one, each cut to its clip; `image(...)` draws the
+  same into a picture for tests and captures), `GlyphCache` (each glyph once per font, size, scale, quarter of a pixel
+  and smoothing; SF Symbols, drawn in an opaque colour so the mask is the shape's whole coverage), `TextLayout` (Core
+  Text shapes, wraps, truncates; a line's height and baseline rounded up as AppKit's text system rounds them, so text
+  sits where a label's does), `Scene`, `CanvasView` (one `CAMetalLayer`, a frame once a pass of the run loop when one
+  is owed, two at most in flight and a 60th of a second apart: the window server puts the window on its glass some 60
+  times a second, and frames drawn faster cost it more and waited on the main thread for a drawable; at the display
+  link's refresh instead, each waited 26 ms for its drawable), `Element` and
+  `ListElement` (only the rows in view painted; the trackpad's deltas and momentum, a rubber band, a wheel by rows,
+  hover that follows a scroll and the real pointer, clicks, a menu, a tip by the point in a row, VoiceOver's rows), regions in a row (`RowRegion`, `RegionsElement`), rows of their own heights, form controls (`Controls.swift`, `Form.swift`), `Spring`, drops. Some 146 tests, pixel tests among them.
+- **Colours are resolved in the plain appearance** (`CanvasView.scene`): in the glass a view's appearance is vibrant,
+  its label greys opaque values the window server blends lighter or darker, which a canvas cannot. To read as AppKit
+  draws them there, a label's grey text is drawn at `PaintContext.onGlass` of its strength (measured against AppKit's
+  ink: 0.617 in dark, 0.912 in light); symbols and coloured text as they are.
+- **Text is smoothed as AppKit draws a label** (its stems darkened: light on dark in the dark appearance, dark on light
+  in the light), and code is not (`smoothed: false`), as the terminal and editor draw it. Unsmoothed, labels had three
+  quarters of AppKit's ink.
+
 ## The terminal engine
 
 The terminal is built the way Rex's is: Ghostty's terminal-state library alone, `libghostty-vt` (parser, grid,
@@ -454,16 +582,25 @@ wrapper drew a frame twice for each title an agent set.
   scrollback, reports to a program that asks and a Command-click on a link of http, https or mailto) and
   `SoltzRenderDemo` (the shell on glass; `--shot out.png` for a frame as a picture, `--bytes file` for what a real
   program wrote, recorded with `script`; `--behind` to measure it without taking the keys; `--for 10` quits after ten
-  seconds and prints the frames presented and skipped, and the bands presented).
+  seconds and prints the frames presented and skipped, and the bands presented; `--scroll` fills a long history and
+  scrolls it two seconds at the display's rate, printing each event's lateness and the main thread's passes; `--glass 3`
+  puts the terminal on a card over three clear glasses, as the app's window has it).
 - **The view draws on output, with no display link** (`TerminalSurface.owe`): at once, or after what is left of the
   least time between frames since the last (`least`): the display's rate (120 Hz on ProMotion) for a second after
   the user typed, scrolled or selected in a pane with the keys (`attend`), while scrolling, and while a picture
   plays (an image changed, `brisk`); a twentieth otherwise: an agent printing on its own is drawn twenty times a
   second at most. A key typed while a frame waits at a twentieth brings it forward, so its echo is not held back.
   Frames come only with output, so the display's rate costs nothing while nothing is printed. A display link that ran only for the frames owed still
-  woke the process nine times for each. The wheel's events of one pass of the run loop are one frame (`oweOnce`): a
-  frame waits for its drawable on the main thread, two refreshes of a 120 Hz display, and with a frame drawn for each
-  event a second of scrolling ended a third of a second behind the fingers. A scroll is drawn at 60 frames a second
+  woke the process nine times for each. The wheel's events of one pass of the run loop are one frame (`oweOnce`): with a
+  frame drawn for each event a second of scrolling ended a third of a second behind the fingers. And no frame waits in
+  `nextDrawable` on the main thread (`TerminalSurface.flying`, `due(after:inFlight:)`): two frames at most are in
+  flight, known by their drawables' presented handlers (one count a frame, not a band), and a frame owed meanwhile is
+  drawn of what is latest when one lands, or after a tenth of a second. On the app's glass the window server shows 60
+  a second, and a frame waited 15.5 ms of its 16.7 for a drawable: 1.85 s of a 2 s scroll with the main thread
+  blocked, so anything else on it (SwiftUI) put frames past the window server's deadline, which was the stutter.
+  Paced so, events came 0.1 to 3 ms late at the middle against 13 to 33. One frame in flight halves the rate (a frame
+  is said to be shown two of the window server's frames after it is handed over); a timer at a 60th beats against
+  the window server (a third of the gaps 25 ms). A scroll is drawn at 60 frames a second
   on such a display, and that is the window server's: it takes some 12 ms to put a frame of this window on its glass,
   whether the terminal is in bands or one layer, with two buffers or three, with a display link asking for 120 or
   none. Presented out of step with the display (`displaySyncEnabled` off) it is 85, and the window server's share
@@ -588,6 +725,19 @@ left alone, and none is made where the agent's own folder is not. The switch doe
 while it is on, for an agent that lacks it (one installed since): an agent that has it is not touched, and a launch
 with the switch off touches nothing. Never a test run (`AgentSetupTests` use a home folder of their own).
 
+**Agents reach each other's panes** (`Workspace.agentPaneCall` in `PaneControl.swift`, `agentPaneTools`): five more
+tools of the same server, while Settings' "Let Programs Open Panes" is on as well (listed either way, as an agent keeps
+the list for an hour; refused with what to turn on). `list_panes` (id, title, folder, what is in front, the caller's
+own marked), `read_pane` (the end of its text), `send_to_pane` (typed as the socket's `sendText` types, then Return a
+moment after: an agent takes one that comes with the paste for a line of it), `open_pane` (beside the caller's own
+pane: a shell typed a line, which stays when it ends; with a `path` an editor on that folder or file of this Mac, as
+one dropped from Finder; with an `address` a page) and `close_pane`. A pane is named by its header's id (`shortID`),
+and they are the socket's panes: local terminals in a tab. This Mac's editors and pages (`macPanes`) are listed and
+closed too, an editor with unsaved files only if the user lets it go, and are never read or typed into. The caller's pane is the one its end of the
+connection runs under (`LineServer` gives each line its peer's pid, `LOCAL_PEERPID`; `localPane(ofProcess:)`), and is
+neither typed into nor closed by itself. What goes to a pane with an agent in it begins with whose it is
+(`[From the agent in Soltz pane …, not from the user.`): an agent reads what is typed to it as the user's word.
+
 Check a change with `sh scripts/e2e.sh` (its Agents step sends a tool call through `nc -U` to the throwaway sshd).
 
 **terminal-browser opens panes** (`PaneControl.swift`): the app answers terminal-browser's own terminal socket protocol
@@ -655,7 +805,9 @@ These came out of a security audit; keep them when changing the code they cover.
 - **Agents**: off unless the user turns it on, and turning it on is what puts it in the agents' settings, its own
   entry only (`AgentSetup`); off takes it out. A Unix socket of mode 600, never a TCP port (a web page reaches
   those). An agent's command goes only to a host with a session connected now: the server opens no connection,
-  answers no host-key question and reads nothing from the vault. No command or output of it is logged.
+  answers no host-key question and reads nothing from the vault. No command or output of it is logged. Its pane
+  tools are the Panes rule's: under that switch too, local terminal panes only, only what prints typed (no escape,
+  so nothing ends the paste early), and a message to an agent says it is an agent's.
 - **Panes**: off unless the user turns it on (the socket then answers only `hello`, with no method). A Unix socket of mode 600 before it listens, a peer of another user hung
   up on (`getpeereid`, which is why `LineServer` is plain sockets and not Network's), never a TCP port. A program
   reaches local terminal panes only: a host's session (one with `args` or a saved host, connecting or not), a files

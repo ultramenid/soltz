@@ -70,7 +70,7 @@ import Testing
         let found = try await ask(#"{"jsonrpc":"2.0","id":"d","method":"server/discover","params":{\#(modern)}}"#)
         #expect(found?["result"]?["supportedVersions"] == ["2026-07-28"] && found?["result"]?["resultType"] == "complete")
         let tools = try await ask(#"{"jsonrpc":"2.0","id":2,"method":"tools/list","params":{\#(modern)}}"#)
-        #expect(tools?["result"]?["tools"]?.array?.compactMap { $0["name"]?.string } == ["list_hosts", "run_command"])
+        #expect(tools?["result"]?["tools"]?.array?.compactMap { $0["name"]?.string } == ["list_hosts", "run_command"] + Workspace.agentPaneTools)
         let other = try await ask(#"{"jsonrpc":"2.0","id":3,"method":"tools/list","params":{"_meta":{"io.modelcontextprotocol/protocolVersion":"2030-01-01"}}}"#)
         #expect(other?["error"]?["code"] == -32022)
         #expect(try await ask(#"{"jsonrpc":"2.0","id":4,"method":"resources/list"}"#)?["error"]?["code"] == -32601)

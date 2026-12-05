@@ -100,6 +100,7 @@ public class TextSelectionManager: NSObject {
                 selection.suggestedXPos = layoutManager?.rectForOffset($0.location)?.minX
                 return selection
             }
+        mergeSelections()
         updateSelectionViews()
         delegate?.setNeedsDisplay()
 
@@ -133,6 +134,33 @@ public class TextSelectionManager: NSObject {
         updateSelectionViews()
         NotificationCenter.default.post(Notification(name: Self.selectionChangedNotification, object: self))
         delegate?.setNeedsDisplay()
+    }
+
+    /// Soltz: selections that meet are one, as in VS Code, Zed and Xcode: two kept apart were each edited, so a key
+    /// went in twice, and overlapping ranges were replaced over each other. Ranges that overlap, cursors at one
+    /// offset, and a cursor on a selection's edge merge; two selections that only touch stay two, as VS Code keeps
+    /// them. The longer one is kept, its pivot moved to the end it was at, and the others' cursor views removed.
+    func mergeSelections() {
+        textSelections.sort { $0.range.location < $1.range.location }
+        var merged: [TextSelection] = []
+        for selection in textSelections {
+            guard let last = merged.last,
+                  selection.range.location < last.range.max
+                    || (selection.range.location == last.range.max && (selection.range.isEmpty || last.range.isEmpty))
+            else {
+                merged.append(selection)
+                continue
+            }
+            let (kept, gone) = selection.range.length > last.range.length ? (selection, last) : (last, selection)
+            let union = kept.range.union(gone.range)
+            if let pivot = kept.pivot {
+                kept.pivot = pivot <= kept.range.location ? union.location : union.max
+            }
+            kept.range = union
+            gone.view?.removeFromSuperview()
+            merged[merged.count - 1] = kept
+        }
+        textSelections = merged
     }
 
     // MARK: - Selection Views

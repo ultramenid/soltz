@@ -12,14 +12,19 @@ extension TextView {
         super.layout()
         layoutManager.layoutLines()
         selectionManager.updateSelectionViews(skipTimerReset: true)
+        placeCanvas() // Soltz
     }
 
     open override class var isCompatibleWithResponsiveScrolling: Bool {
-        true
+        // Soltz: on the canvas, a scroll is drawn on the main thread, the canvas moved to the part in sight: the scroll
+        // view moving the view's content by itself would move the canvas away from it.
+        !TextCanvas.isOn
     }
 
     open override func prepareContent(in rect: NSRect) {
-        needsLayout = true
+        // Soltz: on the canvas, a scroll lays the lines in sight out itself, once a refresh (`scheduleViewport`): the
+        // layout pass this asked for laid them out a second time each step.
+        if textCanvas == nil { needsLayout = true }
         super.prepareContent(in: rect)
     }
 
@@ -59,9 +64,16 @@ extension TextView {
     }
 
     public func updatedViewport(_ newRect: CGRect) {
+        if scheduleViewport() { return } // Soltz: on the canvas, once a display refresh
+        viewportNow()
+    }
+
+    /// Soltz: what `updatedViewport` did at each change of the clip view, now done once a refresh on the canvas.
+    func viewportNow() {
         if !updateFrameIfNeeded() {
             layoutManager.layoutLines()
         }
+        placeCanvas() // Soltz
         inputContext?.invalidateCharacterCoordinates()
     }
 

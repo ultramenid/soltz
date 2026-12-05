@@ -41,7 +41,7 @@ struct Snapshots {
 
             let screen = DualPaneView(left: web, right: mac, queue: queue, leftPath: "/var/www", rightPath: "/Users/you/Backups",
                                       leftSource: AnyView(Self.standInPopup("prod-web-01 · SFTP")),
-                                      rightSource: AnyView(Self.standInPopup("This Mac")))
+                                      rightSource: AnyView(Self.standInPopup("This Mac")), cards: .none)
             for dark in [true, false] {
                 try await Self.render(screen, size: CGSize(width: 1180, height: 640), dark: dark, selectFirstRows: true,
                                 to: Self.out.appending(path: dark ? "files-dark.png" : "files-light.png"))
@@ -175,4 +175,9 @@ final class MappedProvider: FileProvider, @unchecked Sendable {
                   onConflict: @escaping @Sendable (TransferConflict) async -> ConflictChoice) async throws {
         throw FileError("Read-only")
     }
+}
+
+extension FilesCards {
+    /// No popups: the screens here are drawn without them (the app's cards are the app's).
+    static var none: FilesCards { FilesCards(search: { _ in AnyView(EmptyView()) }, permissions: { _ in AnyView(EmptyView()) }) }
 }

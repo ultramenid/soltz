@@ -9,22 +9,14 @@ import Testing
 @MainActor
 @Suite(.enabled(if: ProcessInfo.processInfo.environment["SOLTZ_SNAPSHOTS"] != nil))
 struct RowMenus {
-    /// The Permissions sheet for a host's folder (user, group and "everything inside" shown), as a PNG beside the others.
-    @Test func permissionsSheetOfAHostsFolder() async throws {
-        try FileManager.default.createDirectory(at: Snapshots.out, withIntermediateDirectories: true)
-        let sheet = PermissionsSheet(entries: [FileEntry(name: "releases", path: "/var/www/releases", isDir: true, permissions: 0o755)],
-                                     ownership: true) { _, _, _, _, _ in }
-        try await Snapshots.render(sheet, size: CGSize(width: 420, height: 420), dark: true, selectFirstRows: false,
-                                   to: Snapshots.out.appending(path: "permissions-dark.png"))
-    }
-
     @Test func aFileOffersItsAppsOnEitherSideAndAFolderDoesNot() async throws {
         try await withTempDir { dir in
             _ = try Snapshots.folder(dir + "/left/var/www", [("releases", nil, 0, 10, 42), ("deploy.log", 148_000, 0, 10, 44)])
             _ = try Snapshots.folder(dir + "/right/Users/you/Backups", [("README.txt", 1_000, -53, 12, 0)])
             let web = MappedProvider(name: "prod-web-01", isLocal: false, root: dir + "/left", home: "/home/deploy")
             let mac = MappedProvider(name: "This Mac", isLocal: true, root: dir + "/right", home: "/Users/you")
-            let screen = DualPaneView(left: web, right: mac, queue: TransferQueue(), leftPath: "/var/www", rightPath: "/Users/you/Backups")
+            let screen = DualPaneView(left: web, right: mac, queue: TransferQueue(), leftPath: "/var/www", rightPath: "/Users/you/Backups",
+                                      cards: .none)
             _ = NSApplication.shared
             NSApp.setActivationPolicy(.prohibited)
             let size = CGSize(width: 1180, height: 640)

@@ -48,9 +48,17 @@ extension TextView {
             return
         }
         let eventFlags = event.modifierFlags.intersection(.deviceIndependentFlagsMask)
-        if eventFlags == [.control, .shift] {
+        if eventFlags == [.control, .shift] || eventFlags == .option {
             unmarkText()
-            selectionManager.addSelectedRange(NSRange(location: offset, length: 0))
+            // Soltz: ⌥-click adds a cursor too, as VS Code's and Zed's, and on one already there takes it away. A ⌥-drag
+            // is still a box: `dragColumnSelection` sets the selections anew.
+            let ranges = selectionManager.textSelections.map(\.range)
+            let hit = { (range: NSRange) in range.location <= offset && offset <= range.max }
+            if eventFlags == .option, ranges.count > 1, ranges.contains(where: hit) {
+                selectionManager.setSelectedRanges(ranges.filter { !hit($0) })
+            } else {
+                selectionManager.addSelectedRange(NSRange(location: offset, length: 0))
+            }
         } else if eventFlags.contains(.shift) {
             unmarkText()
             shiftClickExtendSelection(to: offset)

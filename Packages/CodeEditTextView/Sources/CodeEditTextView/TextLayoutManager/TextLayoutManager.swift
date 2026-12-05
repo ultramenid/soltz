@@ -84,6 +84,11 @@ public class TextLayoutManager: NSObject {
     package var visibleLineIds: Set<TextLine.ID> = []
     /// Used to force a complete re-layout using `setNeedsLayout`
     package var needsLayout: Bool = false
+    /// Soltz: whether each line fragment is a view of its own (`LineFragmentView`). Off, the text view draws the
+    /// fragments laid out on its canvas (`TextView+Canvas.swift`), and is told after each pass.
+    package var drawsLineViews = true
+    /// Soltz: how many layout passes ran, for the tests that count them.
+    package var layoutPasses = 0
 
     package var transactionCounter: Int = 0
     public var isInTransaction: Bool {

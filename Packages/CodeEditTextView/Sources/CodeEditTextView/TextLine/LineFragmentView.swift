@@ -31,6 +31,10 @@ open class LineFragmentView: NSView {
         // each line placed in a scroll changed the engine SwiftUI hosts the editor in, and SwiftUI measured the whole
         // editor again, every line's view with it: a quarter of each step of a scroll.
         translatesAutoresizingMaskIntoConstraints = false
+        // Soltz: a layer of its own, drawn again only when the line says so. With the one its layer-backed text view
+        // gave it, every line on screen was drawn again for each step of a scroll, though only those scrolled in changed.
+        wantsLayer = true
+        layerContentsRedrawPolicy = .onSetNeedsDisplay
     }
 
     required public init?(coder: NSCoder) {
@@ -81,6 +85,62 @@ open class LineFragmentView: NSView {
         self.lineFragment = newFragment
         self.renderer = renderer
         self.frame.size = CGSize(width: newFragment.width, height: newFragment.scaledHeight)
+        stale = true
+    }
+
+    // MARK: - Soltz: drawn once, kept
+
+    /// Its picture no longer shows its line: drawn again at the next display. AppKit asks a line's layer to display
+    /// for reasons of its own as well (in a scroll, every line on screen, every step, though none changed): those keep
+    /// the picture it has.
+    private var stale = true
+
+    override open var wantsUpdateLayer: Bool { true }
+
+    override open func setNeedsDisplay(_ invalidRect: NSRect) {
+        stale = true
+        super.setNeedsDisplay(invalidRect)
+    }
+
+    override open var needsDisplay: Bool {
+        didSet { if needsDisplay { stale = true } }
+    }
+
+    override open func viewDidChangeBackingProperties() {
+        super.viewDidChangeBackingProperties()
+        needsDisplay = true
+    }
+
+    override open func viewDidChangeEffectiveAppearance() {
+        super.viewDidChangeEffectiveAppearance()
+        needsDisplay = true
+    }
+
+    /// The line drawn into a picture of the layer's size, as `draw(_:)` would draw it into the layer.
+    override open func updateLayer() {
+        guard stale, let layer else { return }
+        stale = false
+        let scale = window?.backingScaleFactor ?? layer.contentsScale
+        let width = Int((bounds.width * scale).rounded(.up)), height = Int((bounds.height * scale).rounded(.up))
+        guard let lineFragment, let renderer, width > 0, height > 0,
+              let space = window?.colorSpace?.cgColorSpace ?? CGColorSpace(name: CGColorSpace.sRGB),
+              let context = CGContext(data: nil, width: width, height: height, bitsPerComponent: 8, bytesPerRow: 0, space: space,
+                                      bitmapInfo: CGImageAlphaInfo.premultipliedFirst.rawValue | CGBitmapInfo.byteOrder32Little.rawValue)
+        else {
+            layer.contents = nil
+            return
+        }
+        context.scaleBy(x: scale, y: scale)
+        context.translateBy(x: 0, y: bounds.height) // flipped, as the view is
+        context.scaleBy(x: 1, y: -1)
+        NSGraphicsContext.saveGraphicsState()
+        NSGraphicsContext.current = NSGraphicsContext(cgContext: context, flipped: true)
+        effectiveAppearance.performAsCurrentDrawingAppearance {
+            renderer.draw(lineFragment: lineFragment, in: context, yPos: 0.0)
+        }
+        NSGraphicsContext.restoreGraphicsState()
+        layer.contentsScale = scale
+        layer.contents = context.makeImage()
     }
 
     /// Draws the line fragment in the graphics context.

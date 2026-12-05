@@ -43,10 +43,16 @@ extension TextView {
         insertMultipleString(strings)
     }
 
-    private func insertMultipleString(_ strings: [String]) {
-        let selectedRanges = selectionManager.textSelections.map(\.range)
+    func insertMultipleString(_ strings: [String]) {
+        // Soltz: in the order of the text, so replacing from the end leaves the ranges before it where they were.
+        let selectedRanges = selectionManager.textSelections.map(\.range).sorted { $0.location < $1.location }
 
         guard selectedRanges.count > 0 else { return }
+        // Soltz: one step to undo for every range, as text typed at several cursors is (not inside a group someone
+        // else holds: ending it would end theirs).
+        let grouping = selectedRanges.count > 1 && _undoManager?.isGrouping == false
+        if grouping { _undoManager?.beginUndoGrouping() }
+        defer { if grouping { _undoManager?.endUndoGrouping() } }
 
         for idx in (0..<selectedRanges.count).reversed() {
             guard idx < strings.count else { break }

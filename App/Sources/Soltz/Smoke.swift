@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 import AppKit
+import SoltzCanvas
 import Foundation
 import SoltzCore
 import SoltzFilesUI
@@ -12,7 +13,7 @@ import SoltzWorkspace
 #if SOLTZ_HARNESS
 
 /// `--smoke`: drives the real window and Rust core, prints one `[PASS]`/`[FAIL]` line per check
-/// and exits 0 (all passed) or 1, within 30 seconds.
+/// and exits 0 (all passed) or 1, within four minutes.
 @MainActor
 enum Smoke {
     static let requested = CommandLine.arguments.contains("--smoke")
@@ -21,8 +22,11 @@ enum Smoke {
 
     nonisolated static func startWatchdog() {
         Thread.detachNewThread {
-            Thread.sleep(forTimeInterval: 30) // the window checks animate a resize three times, and drops are real drags; a run takes 23 s
-            print("[FAIL] watchdog: smoke run did not finish within 30 s")
+            // The window checks animate a resize three times, and drops are real drags; and every surface on the canvas is
+            // used as a user uses it (`canvas…`). A run takes some two minutes.
+            let most: TimeInterval = 240
+            Thread.sleep(forTimeInterval: most)
+            print("[FAIL] watchdog: smoke run did not finish within \(Int(most)) s")
             exit(1)
         }
     }
@@ -33,6 +37,9 @@ enum Smoke {
             print("[\(ok ? "PASS" : "FAIL")] \(name)\(detail.isEmpty ? "" : ": \(detail)")")
             if !ok { failures += 1 }
         }
+        // Projects kept by hand are in the test app's defaults, not in this run's data folder: a run killed between
+        // keeping one and letting it go leaves it for the next. Every run starts with none.
+        workspace.pinned = []
         // A login /bin/sh reads no zsh or bash rc files, so a slow or chatty user shell setup cannot fail the run.
         setenv("SHELL", "/bin/sh", 1)
         check("main window open", NSApp.windows.contains(where: \.isVisible))
@@ -167,6 +174,8 @@ enum Smoke {
         try? "#!/bin/sh\necho deploy\n".write(to: script, atomically: true, encoding: .utf8)
         try? FileManager.default.setAttributes([.posixPermissions: 0o755], ofItemAtPath: script.path(percentEncoded: false))
         try? FileManager.default.createSymbolicLink(atPath: code.appending(path: "run").path(percentEncoded: false), withDestinationPath: "deploy.sh")
+        try? FileManager.default.createDirectory(at: code.appending(path: "lib"), withIntermediateDirectories: true)
+        try? "x\n".write(to: code.appending(path: "lib/util.sh"), atomically: true, encoding: .utf8)
         workspace.newEditorPane(from: nil, in: code.path(percentEncoded: false))
         let editor = workspace.activeSession?.editor
         var wrote = false, marked = false
@@ -190,6 +199,46 @@ enum Smoke {
         workspace.reopen(withEditor)
         check("a launch reopens a code editor on its folder",
               await wait { workspace.sessions.values.contains { $0.editor?.root.hasSuffix("/editor") == true && $0.editor?.listed.isEmpty == false } })
+        await canvasTree(workspace, check)
+        workspace.closeAll()
+        await canvasFind(workspace, check)
+        workspace.closeAll()
+        await canvasChanges(workspace, check)
+        workspace.closeAll()
+        await canvasTabStrip(workspace, check)
+        workspace.closeAll()
+        await canvasGroupSheet(workspace, check)
+        workspace.closeAll()
+        await canvasSidebar(workspace, check)
+        workspace.closeAll()
+        await canvasHeaders(workspace, check)
+        workspace.closeAll()
+        await canvasFindBar(workspace, check)
+        await canvasTransfers(check)
+        workspace.closeAll()
+        await canvasEditor(workspace, check)
+        workspace.closeAll()
+        await canvasSettings(workspace, check)
+        workspace.closeAll()
+        await canvasNewHost(workspace, check)
+        workspace.closeAll()
+        await canvasQuickConnect(workspace, check)
+        workspace.closeAll()
+        await canvasUnlock(workspace, check)
+        workspace.closeAll()
+        await canvasEditorSearch(workspace, check)
+        workspace.closeAll()
+        await canvasEditorFields(workspace, check)
+        workspace.closeAll()
+        await canvasEditHost(workspace, check)
+        workspace.closeAll()
+        await canvasHostEditor(workspace, check)
+        workspace.closeAll()
+        await canvasMarkdown(workspace, check)
+        workspace.closeAll()
+        await canvasConflict(workspace, check)
+        workspace.closeAll()
+        await canvasChrome(workspace, check)
         workspace.closeAll()
         await projects(workspace, dataDir, check)
 
@@ -252,6 +301,12 @@ enum Smoke {
             AppDelegate.titleBarDoubleClick(bar, wasZoomed: bar.isZoomed)
             return true
         }
+        // At its own size on its screen: the drops before move it under the real pointer, and where that is the
+        // system may have sized it to the screen already, with nothing left to fill.
+        if let screen = window.screen?.visibleFrame {
+            window.setFrame(NSRect(origin: CGPoint(x: screen.midX - Theme.window.width / 2, y: screen.midY - Theme.window.height / 2),
+                                   size: Theme.window), display: true)
+        }
         let size = window.frame.size
         let onButton = doubleClick(x: 60)
         let first = doubleClick(x: nil)
@@ -263,7 +318,8 @@ enum Smoke {
         let left = !window.isZoomed
         check("a double click on the window's top strip fills the screen and a second gives the size back; not on a traffic light",
               first && filled && second && back && left && !onButton,
-              "answered \(first) \(second), filled \(filled), back \(back), left alone \(left), on a button \(onButton)")
+              "answered \(first) \(second), filled \(filled), back \(back), left alone \(left), on a button \(onButton)"
+                + (window.attachedSheet.map { ", a sheet is up: \(type(of: $0.contentView?.subviews.first ?? NSView()))" } ?? ""))
 
         // The app quit while it filled the screen, as the window is then found at the next launch: filled, with
         // nothing to go back to. It opens at the app's first size, and from filled a double click gives that size.
@@ -737,7 +793,7 @@ enum Smoke {
         // opens a pane beside it as it does over a terminal; that pane is closed again for what follows.
         let filesPane = workspace.activeSession, tabCount = workspace.tabs.count
         var onList = false
-        if let main = NSApp.windows.first(where: { $0.identifier?.rawValue == "main" }), let table = tables().first(where: { $0.numberOfRows == 2 }) {
+        if let main = NSApp.windows.first(where: { $0.identifier?.rawValue == "main" }), let table = tables().first(where: { $0.numberOfRows == 2 })?.view {
             onList = await SystemDrop.send(Dragged(kind: .host, id: Workspace.thisMac), at: table.convert(CGPoint(x: table.bounds.midX, y: table.bounds.midY), to: nil), in: main)
         }
         let newPane = await wait(2) { workspace.layout.root?.leaves.count == 2 }
@@ -789,6 +845,12 @@ enum Smoke {
         try? fm.removeItem(atPath: trashed)
         check("Move to Trash through the pane's provider: gone from its folder, in the Trash; that Trash item removed",
               deleted && !fm.fileExists(atPath: doomed) && inTrash && !fm.fileExists(atPath: trashed), trashed)
+        if let shown = tables().first(where: { $0.view is CanvasView }) {
+            await canvasFiles(shown, workspace, left, check)
+            await canvasFileCards(shown, workspace, left, check)
+        } else {
+            check("the canvas Files list: on screen", false, "\(tables().map { type(of: $0.view) })")
+        }
     }
 
     /// A user's click on the window during a test run, as one dismissed an e2e alert mid-check: a click on the alert's
@@ -901,8 +963,9 @@ enum Smoke {
         await page.refresh()
         let taken = page.open[a]?.text.string == "theirs\n" && page.open[a]?.dirty == false
         let kept = page.open[b]?.text.string == "mine\n" && page.open[b]?.dirty == true && page.open[b]?.disk == "first\n"
+        let counted = await wait { page.changes?.count == 2 } // git's word comes in after the files are read
         check("a file changed on disk is read again in the editor; one with unsaved edits keeps them, and knows the disk has other text",
-              taken && kept && page.changes?.count == 2, "taken \(taken), kept \(kept), changes \(page.changes?.count ?? -1)")
+              taken && kept && counted, "taken \(taken), kept \(kept), changes \(page.changes?.count ?? -1)")
         page.open[b]?.dirty = false // nothing to ask about as it closes
 
         let saved = workspace.saved
@@ -921,7 +984,7 @@ enum Smoke {
         let listed = workspace.projects(of: Workspace.thisMac).map(\.name) == ["project"]
         project.map { workspace.pin($0, true) }
         check("a shell in a git repository is in that project, with its branch and how many files changed",
-              found && listed, "found \(found), listed \(listed), branch \(project?.branch ?? "none"), changed \(project?.changed ?? -1)")
+              found && listed, "found \(found), listed \(listed) \(workspace.projects(of: Workspace.thisMac).map(\.name)), branch \(project?.branch ?? "none"), changed \(project?.changed ?? -1)")
 
         // The sidebar's search finds a host by what it holds too: a project's name, a session's.
         shell.name = "deploy logs"
@@ -934,10 +997,12 @@ enum Smoke {
         let choices = workspace.newChoices(from: shell, .right)
         choices.first?.run()
         let started = workspace.activeSession
+        // In its project as it is made, not at the end of the host's rows until git answers (`knownProject`).
+        let placed = started?.project != nil && started?.project == shell.project
         let asked = choices.map(\.title) == ["Terminal", "Editor", "Web"] && started !== shell && workspace.layout.root?.leaves.count == 2
         let inProject = workspace.newChoices(in: project).map(\.title) == ["Terminal", "Editor", "Web"]
-        check("a new pane asks what it is to be: a terminal, an editor or a page; the terminal opens in a pane beside the one asked from",
-              asked && inProject, "asked \(choices.map(\.title))")
+        check("a new pane asks what it is to be: a terminal, an editor or a page; the terminal opens in a pane beside the one asked from, in its project at once",
+              asked && inProject && placed, "asked \(choices.map(\.title)), project \(started?.project ?? "none") against \(shell.project ?? "none")")
         started.map { workspace.close($0.id) }
 
         // Its changes beside it, and a comment on a line typed back into it.
@@ -971,7 +1036,7 @@ enum Smoke {
         let pinned = workspace.projects(of: Workspace.thisMac).map(\.name) == ["project"]
         project.map { workspace.pin($0, false) }
         check("a project kept in the sidebar stays with no tab in it, and goes when it is let go",
-              pinned && workspace.projects(of: Workspace.thisMac).isEmpty, "pinned \(pinned)")
+              pinned && workspace.projects(of: Workspace.thisMac).isEmpty, "pinned \(pinned), listed \(workspace.projects(of: Workspace.thisMac).map { "\($0.name) \($0.root)" })")
     }
 
     /// ⇧⌘ with an arrow and ⇧⌘+, each key handed to the menu bar as the app's key monitor hands it.
@@ -1056,11 +1121,7 @@ enum Smoke {
         workspace.closeAll()
     }
 
-    /// Every table in the app's windows (the panes are SwiftUI `Table`s).
-    private static func tables() -> [NSTableView] {
-        func walk(_ view: NSView) -> [NSTableView] { ((view as? NSTableView).map { [$0] } ?? []) + view.subviews.flatMap(walk) }
-        return NSApp.windows.compactMap(\.contentView).flatMap(walk)
-    }
+    private static func tables() -> [ShownList] { ShownList.all() }
 
     private static func wait(_ seconds: Double = 4, until done: () -> Bool) async -> Bool {
         let deadline = Date().addingTimeInterval(seconds)
@@ -1072,11 +1133,202 @@ enum Smoke {
     }
 }
 
+extension Smoke {
+    /// The editor's tree on the canvas (`EditorTreeCanvas`), clicked as the mouse clicks it: one click looks at a file, a
+    /// second keeps it, ⌥ opens it beside, a click opens and closes a folder; the pointer's row is its path's tooltip;
+    /// VoiceOver reads the rows.
+    static func canvasTree(_ workspace: Workspace, _ check: (String, Bool, String) -> Void) async {
+        guard let editor = workspace.sessions.values.first(where: { $0.editor?.root.hasSuffix("/editor") == true })?.editor,
+              let window = NSApp.windows.first(where: { $0.identifier?.rawValue == "main" }) else {
+            return check("the canvas tree: an editor is open", false, "")
+        }
+        func canvases(_ view: NSView) -> [CanvasView] { (view as? CanvasView).map { [$0] } ?? view.subviews.flatMap(canvases) }
+        // The tree's canvas: other surfaces (the sidebar, Find) may be canvases with a list at their root as well.
+        func tree() -> CanvasView? {
+            window.contentView.map(canvases)?.first { canvas in
+                guard !canvas.isHiddenOrHasHiddenAncestor, let list = canvas.root as? ListElement, list.rowCount > 0 else { return false }
+                return list.accessibilityLabel(0) == editor.rows.first?.entry.name
+            }
+        }
+        guard await wait(until: { tree() != nil }),
+              let canvas = tree(),
+              let list = canvas.root as? ListElement,
+              await wait(until: { list.rowCount == editor.rows.count && editor.rows.contains { $0.entry.name == "deploy.sh" } }) else {
+            return check("the canvas tree: drawn on a canvas, its rows the editor's", false, "")
+        }
+        func click(_ name: String, count: Int = 1, flags: NSEvent.ModifierFlags = []) {
+            guard let index = editor.rows.firstIndex(where: { $0.entry.name == name }) else { return }
+            let point = canvas.convert(CGPoint(x: list.rect(ofRow: index).midX, y: list.rect(ofRow: index).midY), to: nil)
+            for type in [NSEvent.EventType.leftMouseDown, .leftMouseUp] {
+                guard let event = NSEvent.mouseEvent(with: type, location: point, modifierFlags: flags, timestamp: 0, windowNumber: window.windowNumber,
+                                                     context: nil, eventNumber: 0, clickCount: count, pressure: 1) else { continue }
+                if type == .leftMouseDown { canvas.mouseDown(with: event) } else { canvas.mouseUp(with: event) }
+            }
+        }
+        let deploy = editor.root + "/deploy.sh", lib = editor.root + "/lib"
+        click("deploy.sh")
+        let looked = await wait { editor.current == deploy && editor.passing == deploy }
+        click("deploy.sh", count: 2)
+        let kept = await wait { editor.current == deploy && editor.passing != deploy }
+        click("lib")
+        let opened = await wait { editor.expanded.contains(lib) && editor.rows.contains { $0.entry.name == "util.sh" } && list.rowCount == editor.rows.count }
+        click("lib")
+        let closed = await wait { !editor.expanded.contains(lib) && list.rowCount == editor.rows.count }
+        click("run", flags: .option)
+        let beside = await wait { editor.columns.count == 2 }
+        // The row under the pointer is lit, and a file with edits not saved has its dot: each changes its row's pixels.
+        func ink(_ image: CGImage?, _ rect: CGRect) -> Int {
+            guard let image, let data = image.dataProvider?.data as Data? else { return -1 }
+            var total = 0
+            for y in Int(rect.minY * 2)..<Int(rect.maxY * 2) where y >= 0 && y < image.height {
+                for x in Int(rect.minX * 2)..<Int(rect.maxX * 2) where x >= 0 && x < image.width { total += Int(data[y * image.bytesPerRow + x * 4 + 3]) }
+            }
+            return total
+        }
+        var lit = false, dotted = false, inks: [Int] = []
+        // A row not shown: the file shown has the tint in place of the pointer's light.
+        if let index = editor.rows.firstIndex(where: { $0.entry.name == "lib" }) {
+            let row = list.rect(ofRow: index)
+            let plain = ink(canvas.image(scale: 2), row)
+            list.hover(at: CGPoint(x: row.midX, y: row.midY))
+            let hovered = ink(canvas.image(scale: 2), row)
+            list.hover(at: nil)
+            lit = hovered > plain
+            inks += [plain, hovered]
+        }
+        if let index = editor.rows.firstIndex(where: { $0.entry.name == "deploy.sh" }), let file = editor.open[deploy] {
+            let row = list.rect(ofRow: index)
+            try? await Task.sleep(for: .milliseconds(500)) // the tree has taken what the clicks changed (the file shown)
+            let clean = ink(canvas.image(scale: 2), row)
+            file.dirty = true
+            dotted = await wait { ink(canvas.image(scale: 2), row) > clean }
+            inks += [clean, ink(canvas.image(scale: 2), row)]
+            file.dirty = false
+        }
+        let readable = canvas.accessibilityChildren()?.compactMap { ($0 as? NSAccessibilityElement)?.accessibilityLabel() } ?? []
+        if let index = editor.rows.firstIndex(where: { $0.entry.name == "deploy.sh" }) {
+            list.hover(at: CGPoint(x: list.rect(ofRow: index).midX, y: list.rect(ofRow: index).midY))
+        }
+        let tip = canvas.toolTip
+        list.hover(at: nil)
+        check("the canvas tree: one click looks, a second keeps, ⌥ opens beside, a folder opens and closes; the pointer's row is lit and its path the tip; a file with edits has its dot; VoiceOver reads the rows",
+              looked && kept && opened && closed && beside && lit && dotted && readable.contains("deploy.sh") && readable.contains("lib") && tip == deploy,
+              "looked \(looked), kept \(kept), opened \(opened), closed \(closed), beside \(beside), lit \(lit), dot \(dotted), ink \(inks), read \(readable), tip \(tip ?? "none")")
+    }
+}
+
+/// A list on screen, an AppKit table or one on the canvas (a selectable `ListElement`): what the checks count and drop on.
+struct ShownList {
+    let view: NSView
+    let numberOfRows: Int
+
+    @MainActor static func all() -> [ShownList] {
+        func walk(_ view: NSView) -> [ShownList] {
+            var found: [ShownList] = []
+            if let table = view as? NSTableView { found.append(ShownList(view: table, numberOfRows: table.numberOfRows)) }
+            if let canvas = view as? CanvasView, let list = canvas.root as? ListElement, list.selectable {
+                found.append(ShownList(view: canvas, numberOfRows: list.rowCount))
+            }
+            return found + view.subviews.flatMap(walk)
+        }
+        return NSApp.windows.compactMap(\.contentView).flatMap(walk)
+    }
+}
+
+extension Smoke {
+    /// The Files pane's list on the canvas, used as a user uses it: a double click opens a folder and
+    /// ⌘↑ goes back up; typing a name's first letter goes to it; its menu is the pane's; Rename types over the row and
+    /// renames the file; a drag carries each row selected.
+    static func canvasFiles(_ shown: ShownList, _ workspace: Workspace, _ folder: String, _ check: (String, Bool, String) -> Void) async {
+        guard let canvas = shown.view as? CanvasView, let list = canvas.root as? ListElement, let window = canvas.window,
+              let pane = workspace.activeSession else { return check("the canvas Files list: on screen", false, "") }
+        func index(_ name: String) -> Int? { (0..<list.rowCount).first { list.typeSelectLabel($0) == name } }
+        func point(_ row: Int) -> CGPoint { canvas.convert(CGPoint(x: list.rect(ofRow: row).midX, y: list.rect(ofRow: row).midY), to: nil) }
+        func click(_ name: String, count: Int = 1) {
+            guard let row = index(name) else { return }
+            for type in [NSEvent.EventType.leftMouseDown, .leftMouseUp] {
+                guard let event = NSEvent.mouseEvent(with: type, location: point(row), modifierFlags: [], timestamp: 0, windowNumber: window.windowNumber,
+                                                     context: nil, eventNumber: 0, clickCount: count, pressure: 1) else { continue }
+                if type == .leftMouseDown { canvas.mouseDown(with: event) } else { canvas.mouseUp(with: event) }
+            }
+        }
+        func press(_ characters: String, code: UInt16, flags: NSEvent.ModifierFlags = []) {
+            guard let event = NSEvent.keyEvent(with: .keyDown, location: .zero, modifierFlags: flags, timestamp: ProcessInfo.processInfo.systemUptime,
+                                               windowNumber: window.windowNumber, context: nil, characters: characters,
+                                               charactersIgnoringModifiers: characters, isARepeat: false, keyCode: code) else { return }
+            canvas.keyDown(with: event)
+        }
+        window.makeFirstResponder(canvas)
+        click("tree")
+        click("tree", count: 2)
+        let opened = await wait { pane.filesPath.hasSuffix("/tree") }
+        _ = await wait { list.rowCount != shown.numberOfRows || pane.filesPath.hasSuffix("/tree") }
+        press(String(UnicodeScalar(NSUpArrowFunctionKey)!), code: 126, flags: .command)
+        let back = await wait { pane.filesPath == folder && index("hello.txt") != nil }
+        press("h", code: 4)
+        let typed = await wait { list.selection == index("hello.txt").map { IndexSet(integer: $0) } }
+        // The tip across the row: the name, and over the modified column the date in full (its year).
+        var tips = Set<String>()
+        if let row = index("hello.txt") {
+            let rect = list.rect(ofRow: row)
+            for x in stride(from: rect.minX + 30, to: rect.maxX - 16, by: 8) {
+                list.hover(at: CGPoint(x: x, y: rect.midY))
+                if let tip = canvas.toolTip { tips.insert(tip) }
+            }
+            list.hover(at: nil)
+        }
+        let year = String(Calendar.current.component(.year, from: Date()))
+        let readable = canvas.accessibilityChildren()?.compactMap { ($0 as? NSAccessibilityElement)?.accessibilityLabel() } ?? []
+        // Below the rows: the folder's own menu, as the table's empty part had.
+        var emptyMenu: [String] = []
+        if let below = NSEvent.mouseEvent(with: .rightMouseDown, location: canvas.convert(CGPoint(x: 60, y: canvas.bounds.maxY - 8), to: nil), modifierFlags: [],
+                                          timestamp: 0, windowNumber: window.windowNumber, context: nil, eventNumber: 0, clickCount: 1, pressure: 1),
+           let menu = canvas.menu(for: below) {
+            menu.update()
+            emptyMenu = menu.items.map(\.title).filter { !$0.isEmpty }
+            NotificationCenter.default.post(name: NSMenu.didEndTrackingNotification, object: menu)
+        }
+        let tipped = tips.contains("hello.txt") && tips.contains { $0.contains(year) } && canvas.toolTip == nil
+        let carried = list.dragItems?(IndexSet(0..<list.rowCount)).count ?? 0
+        PaneDrag.starting = []
+        var renamed = false, followed = false, menuItems: [String] = []
+        if let row = index("hello.txt"), let event = NSEvent.mouseEvent(with: .rightMouseDown, location: point(row), modifierFlags: [], timestamp: 0,
+                                                                         windowNumber: window.windowNumber, context: nil, eventNumber: 0, clickCount: 1, pressure: 1),
+           let menu = canvas.menu(for: event) {
+            menu.update()
+            menuItems = menu.items.map(\.title)
+            if let rename = menu.items.firstIndex(where: { $0.title == "Rename" }) {
+                menu.performActionForItem(at: rename)
+                if await wait(until: { canvas.isEditing }), let field = canvas.subviews.compactMap({ $0 as? NSTextField }).first {
+                    // The field follows a scroll, as the table's did: the list pulled a little, it moves with its row.
+                    let (fieldBefore, offsetBefore) = (field.frame.minY, list.offset)
+                    func pull(_ dy: Int32) {
+                        guard let wheel = CGEvent(scrollWheelEvent2Source: nil, units: .pixel, wheelCount: 1, wheel1: dy, wheel2: 0, wheel3: 0) else { return }
+                        wheel.setIntegerValueField(.scrollWheelEventIsContinuous, value: 1)
+                        wheel.setIntegerValueField(.scrollWheelEventScrollPhase, value: 2)
+                        if let event = NSEvent(cgEvent: wheel) { _ = list.scroll(at: CGPoint(x: list.frame.midX, y: list.frame.midY), event: event) }
+                    }
+                    pull(-12)
+                    followed = list.offset != offsetBefore && abs((fieldBefore - field.frame.minY) - (list.offset - offsetBefore)) < 0.5
+                    pull(12) // back where it was
+                    field.stringValue = "hello-renamed.txt"
+                    canvas.endEditing(commit: true)
+                    renamed = await wait { FileManager.default.fileExists(atPath: folder + "/hello-renamed.txt") && index("hello-renamed.txt") != nil }
+                }
+            }
+            NotificationCenter.default.post(name: NSMenu.didEndTrackingNotification, object: menu) // closed: its row's outline goes
+        }
+        check("the canvas Files list: a double click opens a folder and ⌘↑ goes back up; a letter goes to its name; the menu is the pane's; Rename renames over the row; a drag carries the rows; the tip is the name, or the date in full over its column; VoiceOver reads the rows; the empty part has the folder's menu",
+              opened && back && typed && renamed && followed && tipped && readable.contains("hello.txt") && !emptyMenu.isEmpty && !emptyMenu.contains("Rename") && carried == shown.numberOfRows && menuItems.contains("Rename"),
+              "opened \(opened), back \(back), typed \(typed), tips \(tips.sorted()), read \(readable.prefix(4)), below \(emptyMenu.prefix(4)), renamed \(renamed), followed \(followed), carried \(carried) of \(shown.numberOfRows), menu \(menuItems.prefix(6))")
+    }
+}
+
 /// A drop as the system makes it. A real drag follows the pointer, which a test run cannot move: so the window is
 /// moved to put the point under the pointer, a dragging session is begun there, and the button is "let go" by a posted
 /// event. The pasteboard is as SwiftUI writes a `Transferable`: a file promise, with the value's data beside it.
 @MainActor
-private final class SystemDrop: NSObject, NSDraggingSource, @preconcurrency NSFilePromiseProviderDelegate {
+final class SystemDrop: NSObject, NSDraggingSource, @preconcurrency NSFilePromiseProviderDelegate {
     private final class Promise: NSFilePromiseProvider {
         var data = Data()
         override func writableTypes(for pasteboard: NSPasteboard) -> [NSPasteboard.PasteboardType] { super.writableTypes(for: pasteboard) + [Dragged.pasteboardType] }
@@ -1107,7 +1359,7 @@ private final class SystemDrop: NSObject, NSDraggingSource, @preconcurrency NSFi
     }
 
     /// True when a view took the drop. Tried again when the pointer was moved off meanwhile.
-    private static func send(at point: NSPoint, in window: NSWindow, items: (SystemDrop) -> [any NSPasteboardWriting]) async -> Bool {
+    static func send(at point: NSPoint, in window: NSWindow, items: (SystemDrop) -> [any NSPasteboardWriting]) async -> Bool {
         guard let view = window.contentView else { return false }
         func mouse(_ type: NSEvent.EventType) -> NSEvent? {
             NSEvent.mouseEvent(with: type, location: point, modifierFlags: [], timestamp: ProcessInfo.processInfo.systemUptime,

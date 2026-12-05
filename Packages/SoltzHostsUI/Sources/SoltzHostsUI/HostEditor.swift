@@ -510,7 +510,7 @@ public struct HostEditor: View {
         let errorDescription: String?
     }
 
-    nonisolated static func detectedSerialPorts() -> [String] {
+    public nonisolated static func detectedSerialPorts() -> [String] {
         ((try? FileManager.default.contentsOfDirectory(atPath: "/dev")) ?? [])
             .filter { $0.hasPrefix("cu.") }.sorted().map { "/dev/" + $0 }
     }
@@ -524,7 +524,7 @@ public struct HostEditor: View {
     }
 
     /// `list`, plus the current value when it is one this build does not know.
-    static func options<T: Hashable>(_ list: [T], current: T?) -> [T] {
+    public static func options<T: Hashable>(_ list: [T], current: T?) -> [T] {
         guard let current, !list.contains(current) else { return list }
         return list + [current]
     }
@@ -544,7 +544,7 @@ public struct HostEditor: View {
         Text("Off").tag(Bool?.some(false))
     }
 
-    static func title(_ type: ConnectionType) -> String {
+    public static func title(_ type: ConnectionType) -> String {
         switch type {
         case .ssh: "SSH / SFTP"
         case .serial: "Serial"
@@ -555,7 +555,7 @@ public struct HostEditor: View {
         }
     }
 
-    static func title(_ mode: ProxyMode) -> String {
+    public static func title(_ mode: ProxyMode) -> String {
         switch mode {
         case .direct: "Direct"
         case .system: "System"
@@ -577,7 +577,7 @@ public struct HostEditor: View {
         }
     }
 
-    static func title(_ parity: SerialParity) -> String {
+    public static func title(_ parity: SerialParity) -> String {
         switch parity {
         case .none: "None"
         case .even: "Even"
@@ -586,7 +586,7 @@ public struct HostEditor: View {
         }
     }
 
-    static func title(_ flow: SerialFlowControl) -> String {
+    public static func title(_ flow: SerialFlowControl) -> String {
         switch flow {
         case .none: "None"
         case .xonXoff: "XON/XOFF"
@@ -596,7 +596,7 @@ public struct HostEditor: View {
     }
 
     /// Upstream `EncodingSelector` groups; UTF-8 is the unset default.
-    static let encodings: [(group: String, options: [(value: String, title: String)])] = [
+    public static let encodings: [(group: String, options: [(value: String, title: String)])] = [
         ("Unicode", [("utf-16le", "UTF-16 LE"), ("utf-16be", "UTF-16 BE")]),
         ("Western European", [("iso-8859-1", "ISO-8859-1 (Latin-1)"), ("iso-8859-15", "ISO-8859-15 (Latin-9)"), ("windows-1252", "Windows-1252")]),
         ("Central European", [("iso-8859-2", "ISO-8859-2 (Latin-2)"), ("windows-1250", "Windows-1250")]),

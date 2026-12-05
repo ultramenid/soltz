@@ -11,6 +11,7 @@ public struct DualPaneView: View {
     @Environment(\.filesStyle) private var style
     private let leftSource: AnyView?
     private let rightSource: AnyView?
+    private let cards: FilesCards
 
     @ViewState private var leftPath: String
     @ViewState private var rightPath: String
@@ -24,14 +25,16 @@ public struct DualPaneView: View {
     ///   - queue: usually one for the whole app, as upstream's queue is global.
     ///   - leftPath, rightPath: where each pane opens; empty is the provider's home.
     ///   - leftSource, rightSource: shown first in each pane's header, e.g. a source popup; nil shows the provider's name.
+    ///   - cards: each pane's Search Subfolders… and Permissions… (`FilePaneView`).
     public init(left: any FileProvider, right: any FileProvider, queue: TransferQueue,
                 leftPath: String = "", rightPath: String = "",
-                leftSource: AnyView? = nil, rightSource: AnyView? = nil) {
+                leftSource: AnyView? = nil, rightSource: AnyView? = nil, cards: FilesCards) {
         self.left = left
         self.right = right
         self.queue = queue
         self.leftSource = leftSource
         self.rightSource = rightSource
+        self.cards = cards
         _leftPath = ViewState(initialValue: leftPath)
         _rightPath = ViewState(initialValue: rightPath)
     }
@@ -87,7 +90,8 @@ public struct DualPaneView: View {
                      },
                      onReceive: { items, source, folder in
                          queue.enqueue(items, from: source, to: provider(side), into: folder) { reload(side) }
-                     })
+                     },
+                     cards: cards)
             .frame(maxWidth: .infinity, maxHeight: .infinity)
     }
 

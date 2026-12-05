@@ -94,6 +94,11 @@ extension TextViewController {
         if textView.undoManager?.isUndoing ?? false || textView.undoManager?.isRedoing ?? false {
             return true
         }
+        // Soltz: the filters are one cursor's (they end by setting the one selection): with ⌘D's several, a Return
+        // left one cursor of three. Several cursors type what is typed, as it is.
+        if textView.selectionManager.textSelections.count > 1 {
+            return true
+        }
 
         let indentationUnit = configuration.behavior.indentOption.stringValue
         let indenter: TextualIndenter = getTextIndenter()

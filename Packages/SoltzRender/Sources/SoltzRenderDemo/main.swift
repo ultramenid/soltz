@@ -7,6 +7,10 @@
 //   SoltzRenderDemo --bench         what putting a frame together costs
 //   SoltzRenderDemo --behind        the shell's window shown without taking the keys: for a measurement
 //   SoltzRenderDemo --for 10        quits after ten seconds and prints the frames it presented and skipped
+//   SoltzRenderDemo --scroll        4000 lines of history, then two seconds of a trackpad scrolling up through them
+//                                   and two back down, twice, each with what it cost; then quits
+//   SoltzRenderDemo --glass 3       the terminal on a card of glass over the window's, with three clear glasses
+//                                   under that (Settings' Blur at its most), as the app's window puts it on screen
 import AppKit
 import Darwin
 import SoltzRender
@@ -176,7 +180,9 @@ MainActor.assumeIsolated {
     guard let surface = TerminalSurface(), let shell = Shell(path: ProcessInfo.processInfo.environment["SHELL"] ?? "/bin/zsh") else {
         fatalError("no surface or no shell")
     }
-    let window = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 800, height: 500),
+    let scrolls = CommandLine.arguments.contains("--scroll")
+    // Scrolled, the size of a pane in the app's window, whose every line is drawn again for each step.
+    let window = NSWindow(contentRect: NSRect(x: 0, y: 0, width: scrolls ? 1500 : 800, height: scrolls ? 950 : 500),
                           styleMask: [.titled, .closable, .resizable, .fullSizeContentView], backing: .buffered, defer: false)
     window.title = "Soltz Render"
     window.isOpaque = false
@@ -188,12 +194,41 @@ MainActor.assumeIsolated {
     content.addSubview(surface)
     glass.contentView = content
     window.contentView = glass
-    NSLayoutConstraint.activate([
+    if let layers = argument("--glass").flatMap(Int.init) {
+        // As the app's window is: Settings' Blur as that many clear glasses under the window's glass, and the pane a
+        // card of glass on it, which the window server puts together again for each frame the terminal presents.
+        let under = NSView(frame: window.contentLayoutRect)
+        for view in (0 ..< layers).map({ _ in NSGlassEffectView() }) + [glass] {
+            view.style = view === glass ? .regular : .clear
+            view.frame = under.bounds
+            view.autoresizingMask = [.width, .height]
+            under.addSubview(view)
+        }
+        window.contentView = under
+        let card = NSGlassEffectView(), inside = NSView()
+        card.cornerRadius = 16
+        card.contentView = inside
+        card.translatesAutoresizingMaskIntoConstraints = false
+        content.addSubview(card)
+        surface.removeFromSuperview()
+        inside.addSubview(surface)
+        NSLayoutConstraint.activate([
+            card.topAnchor.constraint(equalTo: content.safeAreaLayoutGuide.topAnchor),
+            card.bottomAnchor.constraint(equalTo: content.bottomAnchor, constant: -8),
+            card.leadingAnchor.constraint(equalTo: content.leadingAnchor, constant: 8),
+            card.trailingAnchor.constraint(equalTo: content.trailingAnchor, constant: -8),
+            surface.topAnchor.constraint(equalTo: inside.topAnchor, constant: 6),
+            surface.bottomAnchor.constraint(equalTo: inside.bottomAnchor, constant: -6),
+            surface.leadingAnchor.constraint(equalTo: inside.leadingAnchor, constant: 6),
+            surface.trailingAnchor.constraint(equalTo: inside.trailingAnchor, constant: -6),
+        ])
+    }
+    if surface.superview === content { NSLayoutConstraint.activate([
         surface.topAnchor.constraint(equalTo: content.safeAreaLayoutGuide.topAnchor),
         surface.bottomAnchor.constraint(equalTo: content.bottomAnchor, constant: -8),
         surface.leadingAnchor.constraint(equalTo: content.leadingAnchor, constant: 8),
         surface.trailingAnchor.constraint(equalTo: content.trailingAnchor, constant: -8),
-    ])
+    ]) }
     // Written from a queue of its own: an answer comes on the thread that reads the shell, and a shell that asks
     // and does not read would stop it there, and so itself.
     surface.withTerminal { $0.allowSharedMemoryImages() } // a shell on this Mac, as the app's local shells are
@@ -217,6 +252,22 @@ MainActor.assumeIsolated {
             exit(0)
         }
     }
+    if scrolls {
+        // The history the app's measurement prints (`scrolls` in Snapshot.swift), once the shell's prompt is up.
+        let text = (1 ... 4000).map {
+            "\u{1b}[3\($0 % 7 + 1)m\(String(format: "%05d", $0))\u{1b}[0m deploy -> app-\($0) != healthy => "
+                + "\u{1b}[2mretrying the upstream after its timeout, as the rest of a long line does\u{1b}[0m\r\n"
+        }.joined()
+        DispatchQueue.main.asyncAfter(deadline: .now() + 1.5) { DispatchQueue.global().async { surface.feed(Data(text.utf8)) } }
+        Task { @MainActor in
+            try? await Task.sleep(for: .seconds(3))
+            for round in 1 ... 2 {
+                await scrolling("up \(round)", window, surface, step: 30)
+                await scrolling("down \(round)", window, surface, step: -30)
+            }
+            exit(0)
+        }
+    }
     if CommandLine.arguments.contains("--behind") {
         window.orderFrontRegardless()
     } else {
@@ -225,4 +276,92 @@ MainActor.assumeIsolated {
         app.activate()
     }
     withExtendedLifetime(delegate) { app.run() }
+}
+
+/// How late each scroll event came to the app, in ms, while `scrolling` measures.
+nonisolated(unsafe) var late: [Double] = []
+
+/// The CPU this process has used, in ms.
+func spent() -> Double {
+    var usage = rusage()
+    getrusage(RUSAGE_SELF, &usage)
+    return Double(usage.ru_utime.tv_sec + usage.ru_stime.tv_sec) * 1000 + Double(usage.ru_utime.tv_usec + usage.ru_stime.tv_usec) / 1000
+}
+
+/// The window server's share of a core over `seconds`.
+func windowServer(over seconds: Int) async -> Double? {
+    await Task.detached {
+        let top = Process(), out = Pipe()
+        top.executableURL = URL(filePath: "/usr/bin/top")
+        top.arguments = ["-l", "2", "-s", "\(seconds)", "-stats", "command,cpu"] // the first sample is since boot
+        top.standardOutput = out
+        guard (try? top.run()) != nil else { return nil }
+        let lines = String(decoding: out.fileHandleForReading.readDataToEndOfFile(), as: UTF8.self).split(separator: "\n")
+        return lines.last { $0.hasPrefix("WindowServer") }?.split(separator: " ").last.flatMap { Double($0) }
+    }.value
+}
+
+/// Two seconds of a trackpad's events at the display's rate, `step` points each, with their phases, made on a thread
+/// of their own as the system's come whatever the app does, as the app's own measurement makes them (`scrolling` in
+/// Snapshot.swift). Prints how late they came, the main thread's passes, the frames and bands, the CPU and the window
+/// server's share meanwhile, and the CPU of the second after.
+@MainActor
+func scrolling(_ name: String, _ window: NSWindow, _ surface: TerminalSurface, step: Int32) async {
+    let rate = window.screen?.maximumFramesPerSecond ?? 60
+    let count = rate * 2, frame = 1000 / Double(rate)
+    guard let content = window.contentView, window.occlusionState.contains(.visible) else { return print("scrolling \(name): the window is not on screen") }
+    let inWindow = CGPoint(x: content.bounds.midX, y: content.bounds.midY)
+    typealias Place = @convention(c) (CGEvent, CGPoint) -> Void
+    let place = dlsym(UnsafeMutableRawPointer(bitPattern: -2), "CGEventSetWindowLocation").map { unsafeBitCast($0, to: Place.self) }
+    let number = Int64(window.windowNumber)
+    late = []
+    let monitor = NSEvent.addLocalMonitorForEvents(matching: .scrollWheel) { event in
+        late.append((ProcessInfo.processInfo.systemUptime - event.timestamp) * 1000)
+        return event
+    }
+    nonisolated(unsafe) var began = CFAbsoluteTimeGetCurrent(), passes: [Double] = []
+    let stages = CFRunLoopActivity.afterWaiting.rawValue | CFRunLoopActivity.beforeWaiting.rawValue
+    let observer = CFRunLoopObserverCreateWithHandler(nil, stages, true, 0) { _, stage in
+        if stage == .afterWaiting { began = CFAbsoluteTimeGetCurrent() } else { passes.append((CFAbsoluteTimeGetCurrent() - began) * 1000) }
+    }
+    CFRunLoopAddObserver(CFRunLoopGetMain(), observer, .commonModes)
+    var times: [CFTimeInterval] = []
+    surface.onShown = { times.append($0) }
+    let (cpu, frames, bands, shown) = (spent(), surface.framesDrawn, surface.bandsPresented, surface.framesShown)
+    async let server = windowServer(over: 2)
+    Thread.detachNewThread {
+        let start = Date()
+        for index in 0 ..< count {
+            let stamp = clock_gettime_nsec_np(CLOCK_UPTIME_RAW)
+            DispatchQueue.main.async {
+                guard let event = CGEvent(scrollWheelEvent2Source: nil, units: .pixel, wheelCount: 1, wheel1: step, wheel2: 0, wheel3: 0) else { return }
+                event.timestamp = stamp
+                event.setIntegerValueField(.scrollWheelEventIsContinuous, value: 1)
+                event.setIntegerValueField(.scrollWheelEventScrollPhase, value: index == 0 ? 1 : index == count - 1 ? 4 : 2)
+                if let field = CGEventField(rawValue: 51) { event.setIntegerValueField(field, value: number) }
+                place?(event, inWindow)
+                NSEvent(cgEvent: event).map { NSApp.postEvent($0, atStart: false) }
+            }
+            Thread.sleep(until: start.addingTimeInterval(Double(index + 1) / Double(rate))) // by the clock: a sleep of a frame each is longer
+        }
+    }
+    try? await Task.sleep(for: .milliseconds(2300))
+    CFRunLoopRemoveObserver(CFRunLoopGetMain(), observer, .commonModes)
+    monitor.map(NSEvent.removeMonitor)
+    let used = spent() - cpu
+    let (drawn, presented) = (surface.framesDrawn - frames, surface.bandsPresented - bands)
+    let onScreen = surface.framesShown - shown
+    surface.onShown = nil
+    // How evenly the frames came to the display: the gaps between them, against the window server's 60th of a second.
+    let gaps = zip(times.dropFirst(), times).map { ($0 - $1) * 1000 }
+    let even = gaps.count { abs($0 - 1000 / 60) < 2 }, long = gaps.count { $0 > 1000 / 60 + 2 }
+    let share = await server
+    let resting = spent()
+    try? await Task.sleep(for: .seconds(1))
+    let sorted = late.sorted(), busy = passes.filter { $0 >= 1 }.sorted()
+    func ms(_ value: Double?) -> String { String(format: "%.1f", value ?? 0) }
+    print("scrolling \(name): \(late.count) of \(count) events came, late by \(ms(sorted.isEmpty ? nil : sorted[sorted.count / 2])) ms at the middle and "
+        + "\(ms(sorted.last)) at the most; main thread passes over a frame (\(ms(frame)) ms) \(passes.count { $0 > frame }), at the middle "
+        + "\(ms(busy.isEmpty ? nil : busy[busy.count / 2])), the longest \(ms(busy.last)); \(drawn) frames (\(onScreen) shown: \(even) of their gaps a 60th, \(long) longer, the longest \(ms(gaps.max()))), \(presented) bands; \(Int(used)) ms of CPU, "
+        + "the window server at \(share.map { String(format: "%.0f", $0) } ?? "?")%; \(Int(spent() - resting)) ms of CPU in the second after")
 }

@@ -6,6 +6,7 @@
 //
 
 import AppKit
+import SoltzCanvas
 
 public enum TextAttachmentAction {
     /// Perform no action.
@@ -23,6 +24,9 @@ public protocol TextAttachment: AnyObject {
 
     func draw(in context: CGContext, rect: NSRect)
 
+    /// Soltz: drawn on the text's canvas (`TextView+Canvas.swift`), `rect` in the canvas's coordinates.
+    @MainActor func paint(_ scene: inout Scene, _ context: PaintContext, in rect: NSRect)
+
     /// The action that should be performed when this attachment is invoked (double-click, enter pressed).
     /// This method is optional, by default the attachment is discarded.
     func attachmentAction() -> TextAttachmentAction
@@ -30,6 +34,7 @@ public protocol TextAttachment: AnyObject {
 
 public extension TextAttachment {
     func attachmentAction() -> TextAttachmentAction { .discard }
+    @MainActor func paint(_: inout Scene, _: PaintContext, in _: NSRect) {}
 }
 
 /// Type-erasing type for ``TextAttachment`` that also contains range information about the attachment.

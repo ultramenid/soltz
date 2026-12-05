@@ -96,7 +96,6 @@ enum Theme {
     static let sheetRowHeight: CGFloat = 41     // 23 px
     static let fieldWidth: CGFloat = 154        // 86 px
     static let buttonHeight: CGFloat = 26       // 14.3 px
-    static let settingsChrome: CGFloat = 120    // the Settings card around its rows (title, Done), and its margins in the window
     static let scrim = 0.32                     // the window behind a popup's card
     static let blurLayers = 3                   // Settings' Blur at its most: clear glass under the window's own. Each is one more pass over the whole window: in a large window on a busy Mac, 2 cost a sixth of the frames and 4 a third
     static let dropFill = 0.16                  // the half of a pane a dropped row's pane would take
@@ -212,32 +211,6 @@ struct Pill: ButtonStyle {
         .opacity(configuration.isPressed ? 0.75 : 1)
         .scaleEffect(configuration.isPressed ? 0.96 : 1)
         .animation(Theme.motion, value: configuration.isPressed)
-    }
-}
-
-/// A pane header's icon button: a quiet circle under the pointer, and the press `Pill` has.
-struct PaneButton: ButtonStyle {
-    func makeBody(configuration: Configuration) -> some View { Face(configuration: configuration) }
-
-    private struct Face: View {
-        let configuration: Configuration
-        @ViewState private var hovering = false
-        @Environment(\.isEnabled) private var isEnabled
-
-        var body: some View {
-            configuration.label
-                .font(.system(size: Theme.paneIcon))
-                .contentTransition(.symbolEffect(.replace)) // Maximize turning into Restore
-                .foregroundStyle(.primary)
-                .opacity(isEnabled ? (hovering ? 1 : 0.6) : 0.3)
-                .frame(width: Theme.paneButton, height: Theme.paneButton)
-                .background { if hovering && isEnabled { Circle().fill(.fill.tertiary).transition(Theme.arrival) } }
-                .contentShape(.circle)
-                .scaleEffect(configuration.isPressed ? 0.9 : 1)
-                .onHover { hovering = $0 }
-                .animation(Theme.motion, value: hovering)
-                .animation(Theme.motion, value: configuration.isPressed)
-        }
     }
 }
 

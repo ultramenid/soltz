@@ -14,7 +14,8 @@ enum SettingsKey {
     static let lineHeight = "terminalLineHeight"
     /// Agents on this Mac may run commands on the connected hosts (Agents.swift); off unless turned on.
     static let agents = "agentAccess"
-    /// terminal-browser in a local shell may open, type into and focus local panes (PaneControl.swift); off unless turned on.
+    /// terminal-browser in a local shell may open, type into and focus local panes, and an agent read, type into,
+    /// open and close them (PaneControl.swift); off unless turned on.
     static let paneControl = "paneControl"
     /// A launch starts the agent that was in a reopened local shell where it left off (`Workspace.resumes`); on
     /// unless turned off.
@@ -40,114 +41,9 @@ enum AppearanceSetting: String, CaseIterable, Identifiable {
     }
 }
 
-/// A setting that is dragged, in a view of its own: it is written at every step of the drag, and whatever reads the
-/// setting is worked out again each time. Read by `SettingsView` itself, that was the whole form with every font's
-/// name in it, most of a frame a step, and the slider came after the pointer.
-private struct SliderRow: View {
-    let title: String
-    var range = 0.0...1.0
-    var step: Double?
-    /// The value is a multiple, shown beside the slider with its ends named (Line Height).
-    var times = false
-    @AppStorage private var value: Double
-
-    init(title: String, key: String, unset: Double, range: ClosedRange<Double> = 0...1, step: Double? = nil, times: Bool = false) {
-        (self.title, self.range, self.step, self.times) = (title, range, step, times)
-        _value = AppStorage(wrappedValue: unset, key)
-    }
-
-    var body: some View {
-        LabeledContent(title) {
-            if times, let step {
-                Slider(value: $value, in: range, step: step) {
-                    Text(title)
-                } minimumValueLabel: {
-                    Text("\(Int(range.lowerBound))×")
-                } maximumValueLabel: {
-                    Text("\(Int(range.upperBound))×")
-                }
-                .labelsHidden()
-                Text(value, format: .number.precision(.fractionLength(2))).monospacedDigit()
-            } else {
-                Slider(value: $value, in: range) { Text(title) }.labelsHidden()
-            }
-        }
-    }
-}
-
-struct SettingsView: View {
-    @AppStorage(SettingsKey.appearance) private var appearance = AppearanceSetting.system
-    @AppStorage(SettingsKey.fontFamily) private var fontFamily = ""
-    @AppStorage(SettingsKey.fontSize) private var fontSize = Theme.terminalSize
-    @AppStorage(Updates.automatic) private var checksForUpdates = true
-    @AppStorage(SettingsKey.agents) private var agents = false
-    @AppStorage(SettingsKey.paneControl) private var paneControl = false
-    @AppStorage(SettingsKey.resume) private var resume = true
-    @Environment(Workspace.self) private var workspace
-    @ViewState private var families: [String] = []
-
-    var body: some View {
-        Form {
-            Section("Appearance") {
-                Picker("Theme", selection: $appearance) {
-                    ForEach(AppearanceSetting.allCases) { Text($0.title).tag($0) }
-                }
-                .pickerStyle(.segmented)
-                SliderRow(title: "Blur", key: SettingsKey.blur, unset: 0)
-                SliderRow(title: "Transparency", key: SettingsKey.transparency, unset: 1)
-            }
-            Section("Terminal") {
-                // With its size, as a font is named: the card fits the window it opens in, and does not scroll.
-                LabeledContent("Font") {
-                    Picker("Font", selection: $fontFamily) {
-                        Text("Default").tag("")
-                        ForEach(families, id: \.self) { Text($0).tag($0) }
-                    }
-                    .labelsHidden()
-                    Stepper(value: $fontSize, in: 8...36, step: 1) {
-                        Text("\(Int(fontSize)) pt").monospacedDigit()
-                    }
-                    .accessibilityLabel("Size")
-                }
-                SliderRow(title: "Line Height", key: SettingsKey.lineHeight, unset: Theme.terminalLineHeight, range: 1...2, step: 0.05, times: true)
-                Toggle("Reopen Agents", isOn: $resume)
-            }
-            Section {
-                // The copy button in the switch's own row: the card has no height for a row more.
-                LabeledContent("Use Connected Hosts") {
-                    if agents, let socket = workspace.agentSocket?.path(percentEncoded: false) {
-                        // What an agent is given as its MCP server, e.g. `claude mcp add soltz -- nc -U "<socket>"`.
-                        Button("Copy MCP Command") {
-                            NSPasteboard.general.clearContents()
-                            NSPasteboard.general.setString("nc -U \"\(socket)\"", forType: .string)
-                        }
-                    }
-                    Toggle("Use Connected Hosts", isOn: $agents).labelsHidden().toggleStyle(.switch) // out of a row of its own it would be a checkbox
-                }
-                Toggle("Let Programs Open Panes", isOn: $paneControl)
-                    .help("terminal-browser, run in a terminal on this Mac, can open a terminal beside it, type into it and give it the keys; never a host’s session.")
-            } header: {
-                Text("Agents")
-            } footer: {
-                let given = workspace.agentsSetUp.map(\.rawValue).formatted(.list(type: .and))
-                Text("Agents reach only hosts with a tab open here, programs only local panes. While on, so can any program you run."
-                    + (agents && !given.isEmpty ? " Added to \(given): start an agent again to use it." : ""))
-            }
-            // No header of its own: the card has no height for one more (the version is the switch's second line).
-            Section {
-                Toggle(isOn: $checksForUpdates) {
-                    Text("Check for Updates Automatically")
-                    Text("Version \(Updates.current)")
-                }
-            }
-        }
-        .formStyle(.grouped)
-        .scrollContentBackground(.hidden) // inside the card's scroll view it would paint a panel of its own
-        .scrollDisabled(true)
-        .fixedSize(horizontal: false, vertical: true)
-        .task { families = await Self.cachedMonospacedFamilies(including: fontFamily) }
-    }
-
+/// The fixed-pitch families Settings offers for the terminal (`SettingsSheetCanvas`).
+@MainActor
+enum SettingsView {
     @MainActor private static var cachedFamilies: [String]?
 
     /// Installed fixed-pitch families, computed once off the main actor, plus the saved one even if uninstalled.

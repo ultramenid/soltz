@@ -202,6 +202,21 @@ struct EditorTests {
         #expect(selected == [range(11, 4), range(20, 4), range(25, 4), range(4, 4)])
         #expect(EditorPage.selectingNext(in: text, selected) == selected)
         #expect(EditorPage.selectingNext(in: "aaa", [range(0, 2)]) == [range(0, 2)]) // none that lies over one selected
+        // Begun at a cursor, a run finds whole words only: not the `name` in `rename`.
+        selected = [range(4, 4)]
+        selected = EditorPage.selectingNext(in: text, selected, wholeWord: true)
+        selected = EditorPage.selectingNext(in: text, selected, wholeWord: true)
+        #expect(selected == [range(4, 4), range(11, 4), range(25, 4)])
+        #expect(EditorPage.selectingNext(in: text, selected, wholeWord: true) == selected)
+    }
+
+    /// ⇧⌘L: every place the text is, a cursor's word first, whole words when begun at a cursor.
+    @Test func selectingAll() {
+        let text = "let name = name + rename\nname" as NSString
+        func range(_ location: Int, _ length: Int) -> NSRange { NSRange(location: location, length: length) }
+        #expect(EditorPage.selectingAll(in: text, [range(6, 0)], wholeWord: true) == [range(4, 4), range(11, 4), range(25, 4)])
+        #expect(EditorPage.selectingAll(in: text, [range(11, 4)]) == [range(4, 4), range(11, 4), range(20, 4), range(25, 4)])
+        #expect(EditorPage.selectingAll(in: text, [range(9, 0)]) == [range(9, 0)]) // at no word
     }
 
     /// The search: files by name, the nearest first, and `git grep`'s lines.

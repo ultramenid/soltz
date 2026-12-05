@@ -85,10 +85,10 @@ import Testing
         #expect(reply["id"] == "" && reply["error"]?["message"]?.string != nil)
     }
 
-    @Test func onlyLocalTerminalPanesInATabAreListedOrActedOn() throws {
+    @Test func onlyLocalTerminalPanesInATabAreListedOrActedOn() async throws {
         let workspace = Self.allowed()
         let mine = local(workspace)
-        let host = TerminalSession(title: "me@box", font: TerminalFont())
+        let host = TerminalSession(title: "me@box", font: TerminalFont(), id: "zzzz-host") // no local pane's id begins so
         host.hostID = "saved-host" // a saved host's tab, still connecting: no args yet
         workspace.add(host, .right)
         let quick = TerminalSession(title: "me@box", font: TerminalFont())
@@ -106,7 +106,7 @@ import Testing
         #expect(listed?.first?["tty"] == .null && listed?.first?["command"] == .null, "no shell behind it")
         #expect(try call(workspace, "getCurrentPane", #"{"tty":"/dev/ttys999","cwd":"/"}"#).result?["pane"] == .null)
 
-        for id in [host.id, quick.id, files.id, floating.id, "nope"] {
+        for id in [host.id, quick.id, files.id, floating.id, host.shortID, "nope", "", String(mine.id.prefix(3))] {
             let from = #"{"id":"\#(id)","tab":"t"}"#
             for (method, params) in [("sendText", #"{"pane":"\#(id)","text":"rm -rf ~\n"}"#), ("pasteKey", #"{"pane":"\#(id)"}"#),
                                      ("focusPane", #"{"pane":"\#(id)"}"#), ("neighbor", #"{"from":\#(from),"direction":"left"}"#),
@@ -115,10 +115,21 @@ import Testing
             }
         }
         #expect(workspace.sessions.count == 5, "no split opened")
+        // The agents' tools reach no more: a host's pane is none by its header's id either.
+        for id in [host.shortID, host.id, quick.shortID, files.shortID, floating.shortID] where id != mine.shortID {
+            for tool in ["read_pane", "send_to_pane", "close_pane", "open_pane"] {
+                let refused = await workspace.agentPaneCall(tool, ["pane": .string(id), "beside": .string(id), "text": "rm -rf ~"], from: 0)
+                #expect(refused?.failed == true && refused?.text.contains("No such pane") == true, "\(tool) \(id)")
+            }
+        }
+        #expect(await workspace.agentPaneCall("list_panes", [:], from: 0)?.text == "\(mine.shortID)\tzsh\t\t\t")
 
         #expect(try call(workspace, "sendText", #"{"pane":"\#(mine.id)","text":"ls"}"#).result == [:])
         #expect(try call(workspace, "focusPane", #"{"pane":"\#(mine.id)"}"#).result == [:])
         #expect(workspace.activeSession === mine)
+        // By the id its header shows, as the user says it to an agent.
+        #expect(mine.shortID.count == 4)
+        #expect(try call(workspace, "sendText", #"{"pane":"\#(mine.shortID.uppercased())","text":"ls"}"#).result == [:])
     }
 
     @Test func aBadSplitIsRefusedWithAMessage() throws {
@@ -198,6 +209,61 @@ import Testing
         for _ in 0..<100 where (try? String(contentsOf: file, encoding: .utf8)) != sent { try await Task.sleep(for: .milliseconds(50)) }
         #expect((try? String(contentsOf: file, encoding: .utf8)) == sent)
 
+        // The agents' own tools: the pane a caller is in is its own, and what is typed is only what prints, then Return.
+        let panes = await workspace.agentPaneCall("list_panes", [:], from: pid_t(front))
+        #expect(panes?.failed == false && panes?.text.hasPrefix("\(mine.shortID)\t") == true && panes?.text.hasSuffix("cat\t(yours)") == true)
+        #expect(await workspace.agentPaneCall("send_to_pane", ["pane": .string(mine.shortID), "text": "hi"], from: pid_t(front))?.failed == true, "its own pane")
+        #expect(await workspace.agentPaneCall("send_to_pane", ["pane": .string(mine.shortID), "text": "a\u{1B}[201~\nb"], from: 0)?.failed == false)
+        #expect(await workspace.agentPaneCall("send_to_pane", ["pane": .string(mine.shortID), "text": "c", "enter": false], from: 0)?.failed == false)
+        let typed = sent + "\u{1B}[200~a[201~\nb\u{1B}[201~\rc"
+        for _ in 0..<100 where (try? String(contentsOf: file, encoding: .utf8)) != typed { try await Task.sleep(for: .milliseconds(50)) }
+        #expect((try? String(contentsOf: file, encoding: .utf8)) == typed)
+        #expect(await workspace.agentPaneCall("read_pane", ["pane": .string(mine.shortID)], from: 0)?.failed == true, "never on screen in a test")
+        // A pane opened beside the caller's own, typed its command; closed by its id. The caller's own is not closed.
+        #expect(await workspace.agentPaneCall("open_pane", ["command": "a\nb"], from: pid_t(front))?.failed == true, "one line")
+        #expect(await workspace.agentPaneCall("open_pane", [:], from: 0)?.failed == true, "beside which?")
+        let opened = await workspace.agentPaneCall("open_pane", ["direction": "down", "command": "echo hi"], from: pid_t(front))
+        guard case .split(let made)? = workspace.layout.root else { Issue.record("no pane opened"); return }
+        let beside = try #require(made.second.sessionIds.first.flatMap { workspace.sessions[$0] })
+        #expect(opened?.failed == false && opened?.text.contains("Opened pane \(beside.shortID), a terminal, beside \(mine.shortID)") == true)
+        for _ in 0..<100 where (keys(beside).flatMap { try? String(contentsOf: $0, encoding: .utf8) } ?? "") != "echo hi\n" {
+            try await Task.sleep(for: .milliseconds(50))
+        }
+        #expect(keys(beside).flatMap { try? String(contentsOf: $0, encoding: .utf8) } == "echo hi\n")
+        #expect(await workspace.agentPaneCall("close_pane", ["pane": .string(mine.shortID)], from: pid_t(front))?.failed == true, "its own")
+        #expect(await workspace.agentPaneCall("close_pane", ["pane": .string(beside.shortID)], from: pid_t(front))?.failed == false)
+        #expect(workspace.sessions[beside.id] == nil && workspace.layout.root?.sessionIds == [mine.id])
+        // An editor on a folder or a file's folder, a page at an address: listed and closed, never read or typed into.
+        let note = folder.appending(path: "note.txt").path(percentEncoded: false)
+        try "hello".write(toFile: note, atomically: true, encoding: .utf8)
+        #expect(await workspace.agentPaneCall("open_pane", ["path": "nothing-here"], from: pid_t(front))?.failed == true)
+        #expect(await workspace.agentPaneCall("open_pane", ["path": .string(note), "address": "localhost:3000"], from: pid_t(front))?.failed == true, "one kind")
+        #expect(workspace.sessions.count == 1, "nothing opened by a call refused")
+        #expect(await workspace.agentPaneCall("open_pane", ["path": .string(note), "beside": .string(mine.shortID)], from: 0)?.failed == false)
+        let editor = try #require(workspace.sessions.values.first { $0.editor != nil })
+        for _ in 0..<100 where editor.editor?.tabs != [note] { try await Task.sleep(for: .milliseconds(50)) } // a file is read before it is a tab
+        // Its folder by its name: the editor comes to call it by its real path, the links in it followed.
+        #expect(editor.editor?.root.hasSuffix(folder.lastPathComponent) == true && editor.editor?.tabs == [note])
+        #expect(await workspace.agentPaneCall("open_pane", ["address": "localhost:3000"], from: pid_t(front))?.failed == false)
+        let web = try #require(workspace.sessions.values.first { $0.web != nil })
+        let all = await workspace.agentPaneCall("list_panes", [:], from: 0)?.text ?? ""
+        #expect(all.contains("\(editor.shortID)\t") && all.contains("\teditor\t") && all.contains("\(web.shortID)\t") && all.contains("\tweb page\t"), "\(all)")
+        for id in [editor.shortID, web.shortID] {
+            for tool in ["read_pane", "send_to_pane"] {
+                #expect(await workspace.agentPaneCall(tool, ["pane": .string(id), "text": "x"], from: 0)?.text.contains("No such pane") == true, "\(tool) \(id)")
+            }
+            #expect(await workspace.agentPaneCall("close_pane", ["pane": .string(id)], from: 0)?.failed == false)
+        }
+        #expect(workspace.sessions[editor.id] == nil && workspace.sessions[web.id] == nil)
+        workspace.panesAllowed = false
+        for tool in Workspace.agentPaneTools {
+            let refused = await workspace.agentPaneCall(tool, ["pane": .string(mine.shortID), "text": "rm -rf ~"], from: 0)
+            #expect(refused?.failed == true && refused?.text.contains("Let Programs Open Panes") == true, "\(tool)")
+        }
+        #expect((try? String(contentsOf: file, encoding: .utf8)) == typed, "nothing typed with the switch off")
+        workspace.panesAllowed = true
+        #expect(await workspace.agentPaneCall("run_command", [:], from: 0) == nil, "none of these")
+
         let split = try call(workspace, "split", #"{"from":\#(pane(mine, in: workspace)),"direction":"right","command":["tb","it's"],"size":0.3,"tty":"\#(tty)"}"#,
                              caller: #"{"pid":\#(front),"cwd":"\#(folder.path(percentEncoded: false))"}"#)
         #expect(split.result == [:])
@@ -244,6 +310,11 @@ import Testing
         let pong = await Task.detached { Self.exchange(agents, #"{"jsonrpc":"2.0","id":1,"method":"ping"}"# + "\n", hangUp: true) }.value
         #expect(pong?.contains(#""id":1"#) == true && pong?.contains("result") == true)
         workspace.serveAgents(false)
+
+        // Each line comes with the pid of the program that wrote it (the pane an agent is in is found by it): this test's.
+        let server = LineServer(), told = data.appending(path: "pid.sock").path(percentEncoded: false)
+        server.serve(true, at: told, failed: { Issue.record("\($0)") }) { _, pid in Data("\(pid)".utf8) }
+        #expect(await Task.detached { Self.exchange(told, "who\n", hangUp: true) }.value == "\(getpid())\n")
     }
 
     /// One request on the socket and its answer, as terminal-browser sends it; nil unless the terminal then hangs up.

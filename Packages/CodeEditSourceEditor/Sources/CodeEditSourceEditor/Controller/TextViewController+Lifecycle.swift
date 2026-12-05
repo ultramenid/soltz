@@ -117,10 +117,12 @@ extension TextViewController {
         NotificationCenter.default.addObserver(
             forName: NSView.boundsDidChangeNotification,
             object: scrollView.contentView,
-            queue: .main
+            // Soltz: on the canvas, at once: the gutter's canvas follows the scroll in the same frame as the text's.
+            queue: TextCanvas.isOn ? nil : .main
         ) { [weak self] notification in
             guard let clipView = notification.object as? NSClipView else { return }
-            self?.gutterView.needsDisplay = true
+            // Soltz: on the canvas, the gutter follows the text's canvas as a scroll moves it (`followScroll`).
+            if TextCanvas.isOn { self?.gutterView.followScrollSoon() } else { self?.gutterView.needsDisplay = true }
             self?.minimapXConstraint?.constant = clipView.bounds.origin.x
             NotificationCenter.default.post(name: Self.scrollPositionDidUpdateNotification, object: self)
         }

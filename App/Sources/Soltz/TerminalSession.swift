@@ -36,11 +36,15 @@ final class TerminalSession {
 
     /// What the layout names it by; a launch reopens it under the id it had (`Workspace.reopen`).
     nonisolated let id: String
+    /// What the user calls this pane by to an agent: its id's first letters, before its title on its header
+    /// (`PaneHeader`) and taken for it by the panes' socket (`Workspace.localPane`). It is the pane's for good.
+    // shortcut: two panes share four letters once in 65,536 pairs, and the socket then takes more of the id only; show the shortest prefix one pane alone has if that bites.
+    nonisolated var shortID: String { String(id.prefix(4)).lowercased() }
     @ObservationIgnored let terminal: SoltzTerminalModel
     /// Keystrokes and terminal replies, for the workspace to route.
     @ObservationIgnored let input: AsyncStream<Data>
     var title: String
-    /// Its find bar, while it is open (`FindBar`).
+    /// Its find bar, while it is open (`FindBarCanvas`).
     var find: Find?
     struct Find {
         var text = ""

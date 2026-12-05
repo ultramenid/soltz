@@ -33,7 +33,7 @@ struct HostsLevel {
 
 /// The browser's rules, ported from upstream `HostsPage.tsx`, `connectionFilter.ts`,
 /// `useFolderNavigation.ts` and `folderTree.ts`.
-enum HostRules {
+public enum HostRules {
     static let defaultVaultID = "personal"
 
     /// Live (not tombstoned) host folders.
@@ -165,7 +165,7 @@ enum HostRules {
     }
 
     /// Folders a host may be filed in: its own vault's (upstream `folderOptions`).
-    static func folderChoices(_ folders: [Folder], vaultID: String) -> [(id: String, label: String)] {
+    public static func folderChoices(_ folders: [Folder], vaultID: String) -> [(id: String, label: String)] {
         let live = hostFolders(folders)
         let byID = index(live)
         return live.filter { $0.vaultID == vaultID }

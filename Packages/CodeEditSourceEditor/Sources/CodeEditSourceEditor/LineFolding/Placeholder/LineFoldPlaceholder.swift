@@ -6,6 +6,7 @@
 //
 
 import AppKit
+import SoltzCanvas
 import CodeEditTextView
 
 protocol LineFoldPlaceholderDelegate: AnyObject {
@@ -36,6 +37,19 @@ class LineFoldPlaceholder: TextAttachment {
 
     var width: CGFloat {
         charWidth * 5
+    }
+
+    /// Soltz: as `draw(in:rect:)`, on the text's canvas.
+    func paint(_ scene: inout Scene, _ context: PaintContext, in rect: NSRect) {
+        guard let delegate else { return }
+        let pill = rect.transform(x: charWidth, y: 2.0, width: -charWidth * 2, height: -4.0)
+        scene.shape(pill, radius: pill.height / 2,
+                    fill: context.color(isSelected ? delegate.placeholderSelectedColor() : delegate.placeholderBackgroundColor()))
+        let size = charWidth / 2.5, centerY = rect.midY - size / 2
+        let dot = context.color(isSelected ? delegate.placeholderSelectedTextColor() : delegate.placeholderTextColor())
+        for x in [rect.minX + charWidth * 2 - size, rect.midX - size / 2, rect.maxX - charWidth * 2] {
+            scene.shape(CGRect(x: x, y: centerY, width: size, height: size), radius: size / 2, fill: dot)
+        }
     }
 
     func draw(in context: CGContext, rect: NSRect) {

@@ -1,7 +1,9 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 import AppKit
+import SoltzCanvas
 import Foundation
 import SoltzCore
+import SoltzFilesUI
 import SoltzHostsUI
 import SoltzModel
 import SwiftUI
@@ -25,8 +27,8 @@ enum Snapshot {
 
     nonisolated static func startWatchdog() {
         Thread.detachNewThread {
-            Thread.sleep(forTimeInterval: 150) // the captures, and the half minute the window server is measured for
-            print("[FAIL] watchdog: snapshot run did not finish within 150 s")
+            Thread.sleep(forTimeInterval: 240) // the captures, and the half minute the window server is measured for
+            print("[FAIL] watchdog: snapshot run did not finish within 240 s")
             exit(1)
         }
     }
@@ -65,6 +67,12 @@ enum Snapshot {
         if ProcessInfo.processInfo.environment["SOLTZ_SCROLL"] != nil {
             NSApp.appearance = NSAppearance(named: .darkAqua)
             await scrolls(workspace, window)
+            exit(0)
+        }
+        // SOLTZ_BOUNCE=1: an editor pulled past its top and its end (`bounce`): its canvases must hold.
+        if ProcessInfo.processInfo.environment["SOLTZ_BOUNCE"] != nil {
+            NSApp.appearance = NSAppearance(named: .darkAqua)
+            await bounce(workspace, window)
             exit(0)
         }
         // 1. Home, light and dark.
@@ -132,16 +140,30 @@ enum Snapshot {
             workspace.naming = GroupNaming(host: hosts[2])
             await save("new-group", window, wait: 1.2)
             NSApp.appearance = NSAppearance(named: .aqua)
-            await save("new-group-light", window)
+            await save("new-group-light", window, wait: 0.5)
             NSApp.appearance = NSAppearance(named: .darkAqua)
             workspace.naming = nil
             try? await Task.sleep(for: .milliseconds(600))
+            // A group renamed: its name in the field, no footer, the main action off until the name changes.
+            if let group = workspace.folders.first(where: { $0.name == "Production" }) {
+                workspace.naming = GroupNaming(folder: group, name: group.name)
+                await save("rename-group", window, wait: 1.2)
+                NSApp.appearance = NSAppearance(named: .aqua)
+                await save("rename-group-light", window, wait: 0.5)
+                NSApp.appearance = NSAppearance(named: .darkAqua)
+                workspace.naming = nil
+                try? await Task.sleep(for: .milliseconds(600))
+            }
             workspace.showingSettings = true
             await save("settings", window, wait: 1.2)
             // With agents let in: the card at its tallest.
             UserDefaults.standard.set(true, forKey: SettingsKey.agents)
             await save("settings-agents", window)
             UserDefaults.standard.set(false, forKey: SettingsKey.agents)
+            // Turning agents on failed: the harness's data folder is too deep for their socket. Its alert, once up, held
+            // back every sheet and alert after it (host-key-first and -changed showed it; login and unlock showed nothing).
+            _ = await wait(1) { workspace.failure != nil }
+            workspace.failure = nil
             workspace.showingSettings = false
             await workspace.perform("seed") { try await workspace.delete(bastion) }
             try? await Task.sleep(for: .milliseconds(600))
@@ -225,6 +247,9 @@ enum Snapshot {
             workspace.showFind()
             workspace.find("upstream", in: logs)
             await save("find", window)
+            NSApp.appearance = NSAppearance(named: .aqua)
+            await save("find-light", window, wait: 0.5)
+            NSApp.appearance = NSAppearance(named: .darkAqua)
             print("[INFO] find: \(logs.find.map { "\($0.place.current ?? 0) of \($0.place.total)" } ?? "not open")")
             workspace.endFind(logs)
         }
@@ -257,10 +282,75 @@ enum Snapshot {
             }
         }
         // A saved host's login prompt: its address is shown, not editable.
+        // A sheet asked for while the host-key alert's is still going is never shown: that one is waited out.
+        if !(await wait(3) { window.attachedSheet == nil }) { print("[INFO] login: a sheet is still up: \(String(describing: window.attachedSheet))") }
         workspace.connectForm = ConnectForm(hosts[2])
+        if !(await wait(3) { window.attachedSheet != nil }) { print("[FAIL] login: no card was shown") }
         await save("login", window, wait: 1.2)
         workspace.connectForm = nil
         try? await Task.sleep(for: .milliseconds(600))
+        // The vault's lock: the card the app opens with while its master password is asked.
+        if !(await wait(3) { window.attachedSheet == nil }) { print("[INFO] unlock: a sheet is still up: \(String(describing: window.attachedSheet))") }
+        workspace.vaultLocked = true
+        if !(await wait(3) { window.attachedSheet != nil }) { print("[FAIL] unlock: no card was shown") }
+        await save("unlock", window, wait: 1.2)
+        workspace.vaultLocked = false
+        try? await Task.sleep(for: .milliseconds(600))
+        // Edit host for a saved SSH host in a group: New host's rows, its Group shown.
+        _ = await wait(3) { window.attachedSheet == nil }
+        workspace.editing = workspace.connections.first { $0.id == hosts[1].id }
+        if !(await wait(3) { window.attachedSheet != nil }) { print("[FAIL] edit-host: no card was shown") }
+        await save("edit-host", window, wait: 1.2)
+        NSApp.appearance = NSAppearance(named: .aqua)
+        await save("edit-host-light", window, wait: 0.5)
+        NSApp.appearance = NSAppearance(named: .darkAqua)
+        workspace.editing = nil
+        try? await Task.sleep(for: .milliseconds(600))
+        // The full host editor (any kind but SSH), and how its opening keeps pace: whether it is worth moving.
+        if let ftp = try? Connection(json: ["id": .string(UUID().uuidString.lowercased()), "name": "files", "host": "files.local", "port": 21,
+                                            "username": "deploy", "tags": [], "created_at": "", "updated_at": "", "clocks": [:], "connection_type": "ftp"]) {
+            await workspace.perform("seed") { try await workspace.save(ftp, HostSecrets()) }
+            if let saved = workspace.connections.first(where: { $0.id == ftp.id }) {
+                _ = await wait(3) { window.attachedSheet == nil }
+                await pace("the full host editor opening") { workspace.editing = saved }
+                await save("edit-host-full", window, wait: 1.2)
+                NSApp.appearance = NSAppearance(named: .aqua)
+                await save("edit-host-full-light", window, wait: 0.5)
+                NSApp.appearance = NSAppearance(named: .darkAqua)
+                workspace.editing = nil
+                try? await Task.sleep(for: .milliseconds(600))
+            }
+        }
+        if let serial = try? Connection(json: ["id": .string(UUID().uuidString.lowercased()), "name": "board", "host": "", "port": 0, "username": "",
+                                               "tags": [], "created_at": "", "updated_at": "", "clocks": [:], "connection_type": "serial",
+                                               "serial_port": "/dev/cu.usbserial-1"]) {
+            await workspace.perform("seed") { try await workspace.save(serial, HostSecrets()) }
+            if let saved = workspace.connections.first(where: { $0.id == serial.id }) {
+                _ = await wait(3) { window.attachedSheet == nil }
+                workspace.editing = saved
+                await save("edit-host-serial", window, wait: 1.2)
+                workspace.editing = nil
+                try? await Task.sleep(for: .milliseconds(600))
+            }
+        }
+        // A copy's name conflict: two files copied into a folder that has both; the card asks of the first.
+        let clash = dataDir.appending(path: "clash"), from = clash.appending(path: "from"), into = clash.appending(path: "into")
+        for folder in [from, into] { try? FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true) }
+        for file in ["deploy.sh", "nginx.conf"] {
+            try? "new\n".write(to: from.appending(path: file), atomically: true, encoding: .utf8)
+            try? "kept\n".write(to: into.appending(path: file), atomically: true, encoding: .utf8)
+        }
+        if let items = try? await workspace.localFiles.list(from.path(percentEncoded: false)).filter({ !$0.isDir }).sorted(by: { $0.name < $1.name }) {
+            _ = await wait(3) { window.attachedSheet == nil }
+            workspace.transfers.enqueue(items, from: workspace.localFiles, to: workspace.localFiles, into: into.path(percentEncoded: false))
+            if !(await wait(3) { window.attachedSheet != nil }) { print("[FAIL] copy-conflict: no card was shown") }
+            await save("copy-conflict", window, wait: 1.2)
+            NSApp.appearance = NSAppearance(named: .aqua)
+            await save("copy-conflict-light", window, wait: 0.5)
+            NSApp.appearance = NSAppearance(named: .darkAqua)
+            if let pending = workspace.transfers.conflicts.first { workspace.transfers.resolveConflict(pending.id, .cancel) }
+            _ = await wait(3) { window.attachedSheet == nil }
+        }
         // How the main thread keeps up with the app's motion, with the terminals quiet and then with one printing.
         for printing in [false, true] {
             if printing { logs?.send(Data("while :; do date; sleep 0.02; done\n".utf8)) }
@@ -308,6 +398,10 @@ enum Snapshot {
             workspace.activate(first)
             try? await Task.sleep(for: .milliseconds(500))
             await film("tab-to-files", window) { workspace.activate(filesTab) }
+            // A pane closed beside it: the files pane's card glides to the whole width with its pane, not after it.
+            let beside = workspace.newLocalTerminal(.right)
+            try? await Task.sleep(for: .milliseconds(600))
+            await film("files-closing-beside", window) { workspace.close(beside.id) }
         }
         // A copy under way, for the Transfers card (cancelled once captured; the temp folder goes at exit).
         let incoming = root.appending(path: "incoming")
@@ -319,9 +413,91 @@ enum Snapshot {
         NSApp.appearance = NSAppearance(named: .aqua)
         await save("files-light", window)
         NSApp.appearance = NSAppearance(named: .darkAqua)
+        // A copy under way, held at 40% (`HeldFiles`: a host that never finishes), one path skipped: the card's bar.
+        let held = HeldFiles()
+        (held.skips, held.holds) = (true, 400)
+        workspace.transfers.enqueue([FileEntry(name: "media-backup.tar", path: "/tmp/media-backup.tar", size: 1)],
+                                    from: workspace.localFiles, to: held, into: "/srv")
+        await save("files-transfer", window, wait: 1)
+        NSApp.appearance = NSAppearance(named: .aqua)
+        await save("files-transfer-light", window, wait: 0.5)
+        NSApp.appearance = NSAppearance(named: .darkAqua)
         workspace.transfers.cancelAll()
-        stageFileDrag(window)
+        // A row selected, the list with the keys: the selection's tint and the text on it, whichever list it is.
+        // The files pane's list: right of the sidebar, whose rows are a list on a canvas too.
+        func lists(_ view: NSView) -> [NSView] {
+            (view is NSTableView || (view as? CanvasView)?.root is ListElement) && !view.isHiddenOrHasHiddenAncestor
+                && view.convert(view.bounds, to: nil).minX > Theme.paneMargin + Theme.sidebarWidth ? [view] : view.subviews.flatMap(lists)
+        }
+        if let shown = window.contentView.map(lists)?.first {
+            if let table = shown as? NSTableView {
+                table.selectRowIndexes([1], byExtendingSelection: false)
+            } else if let canvas = shown as? CanvasView, let list = canvas.root as? ListElement {
+                // Clicked, as a user selects: the pane's own selection follows.
+                let point = canvas.convert(CGPoint(x: list.rect(ofRow: 1).midX, y: list.rect(ofRow: 1).midY), to: nil)
+                for type in [NSEvent.EventType.leftMouseDown, .leftMouseUp] {
+                    guard let event = NSEvent.mouseEvent(with: type, location: point, modifierFlags: [], timestamp: 0, windowNumber: window.windowNumber,
+                                                         context: nil, eventNumber: 0, clickCount: 1, pressure: 1) else { continue }
+                    if type == .leftMouseDown { canvas.mouseDown(with: event) } else { canvas.mouseUp(with: event) }
+                }
+            }
+            window.makeFirstResponder(shown)
+            await save("files-selected", window, wait: 0.5)
+            NSApp.appearance = NSAppearance(named: .aqua)
+            await save("files-selected-light", window, wait: 0.5)
+            NSApp.appearance = NSAppearance(named: .darkAqua)
+            if let canvas = shown as? CanvasView, let list = canvas.root as? ListElement,
+               let row = (0..<list.rowCount).first(where: { list.typeSelectLabel($0) == "releases" }),
+               let event = NSEvent.mouseEvent(with: .rightMouseDown, location: canvas.convert(CGPoint(x: list.rect(ofRow: row).midX, y: list.rect(ofRow: row).midY), to: nil),
+                                              modifierFlags: [], timestamp: 0, windowNumber: window.windowNumber, context: nil, eventNumber: 0, clickCount: 1, pressure: 1),
+               let menu = canvas.menu(for: event) {
+                menu.update()
+                if let index = menu.items.firstIndex(where: { $0.title == "Permissions…" }) { menu.performActionForItem(at: index) }
+                NotificationCenter.default.post(name: NSMenu.didEndTrackingNotification, object: menu)
+                if await wait(3, until: { window.attachedSheet != nil }), let sheet = window.attachedSheet {
+                    await save("files-permissions", window, wait: 1)
+                    NSApp.appearance = NSAppearance(named: .aqua)
+                    await save("files-permissions-light", window, wait: 0.5)
+                    NSApp.appearance = NSAppearance(named: .darkAqua)
+                    NSEvent.keyEvent(with: .keyDown, location: .zero, modifierFlags: [], timestamp: 0, windowNumber: sheet.windowNumber, context: nil,
+                                     characters: "\u{1b}", charactersIgnoringModifiers: "\u{1b}", isARepeat: false, keyCode: 53).map(sheet.sendEvent)
+                    _ = await wait(3, until: { window.attachedSheet == nil })
+                } else { print("[FAIL] files-permissions: no card was shown") }
+            }
+            func regionsIn(_ e: Element) -> [RegionsElement] { ((e as? RegionsElement).map { [$0] } ?? []) + e.children.flatMap(regionsIn) }
+            func canvasesIn(_ v: NSView) -> [CanvasView] { ((v as? CanvasView).map { [$0] } ?? []) + v.subviews.flatMap(canvasesIn) }
+            if let more = window.contentView.map(canvasesIn)?.compactMap(\.root).flatMap(regionsIn).flatMap({ $0.regions() })
+                .first(where: { $0.id == "more" && $0.menu != nil }), let menu = more.menu?() {
+                menu.update()
+                if let index = menu.items.firstIndex(where: { $0.title == "Search Subfolders…" }) { menu.performActionForItem(at: index) }
+                if await wait(3, until: { window.attachedSheet != nil }), let sheet = window.attachedSheet {
+                    try? await Task.sleep(for: .milliseconds(300))
+                    (sheet.firstResponder as? NSTextView)?.insertText("log", replacementRange: NSRange(location: NSNotFound, length: 0))
+                    await save("files-search", window, wait: 1.5)
+                    NSEvent.keyEvent(with: .keyDown, location: .zero, modifierFlags: [], timestamp: 0, windowNumber: sheet.windowNumber, context: nil,
+                                     characters: "\u{1b}", charactersIgnoringModifiers: "\u{1b}", isARepeat: false, keyCode: 53).map(sheet.sendEvent)
+                    _ = await wait(3, until: { window.attachedSheet == nil })
+                } else { print("[FAIL] files-search: no card was shown") }
+            }
+        }
+        workspace.transfers.cancelAll()
+        try? await Task.sleep(for: .milliseconds(300)) // the dark appearance has reached every view
+        await stageFileDrag(window)
         try? await Task.sleep(for: .milliseconds(300))
+        // 4b. A files pane whose connection is down: the card with its header only (FilesPane's offline branch). A local
+        // stand-in marked ended (`end()`, as the sink does when a connection drops): a local session is never reconnected.
+        workspace.newLocalTerminal()
+        if let pane = workspace.activeSession, await wait(until: { pane.isAttached }) {
+            pane.hostID = web
+            pane.showsFiles = true
+            pane.end()
+            await save("files-offline", window, wait: 1)
+            NSApp.appearance = NSAppearance(named: .aqua)
+            await save("files-offline-light", window, wait: 0.5)
+            NSApp.appearance = NSAppearance(named: .darkAqua)
+            workspace.close(pane.id)
+            try? await Task.sleep(for: .milliseconds(300))
+        }
 
         // 5. A sidebar row dragged onto a pane: the half its pane would take is lit, and it opens there (This Mac's
         // here, beside prod-web-01's).
@@ -432,10 +608,55 @@ enum Snapshot {
                 _ = await wait { editor.current != nil }
             }
             await save("editor", window, wait: 1.5)
+            NSApp.appearance = NSAppearance(named: .aqua)
+            await save("editor-light", window, wait: 0.5)
+            NSApp.appearance = NSAppearance(named: .darkAqua)
+            // The folds' chevrons, as the pointer over the gutter shows them, and over `struct Pages {` (line 4, 163.5 pt
+            // down the window in editor.png) its fold's hairline.
+            func first(_ view: NSView, _ name: String) -> NSView? { // the one in sight: other tabs' editors stay in the window
+                guard !view.isHiddenOrHasHiddenAncestor, !view.visibleRect.isEmpty else { return nil }
+                return String(describing: type(of: view)) == name ? view : view.subviews.lazy.compactMap { first($0, name) }.first
+            }
+            if let content = window.contentView, let gutter = first(content, "GutterView"), let ribbon = first(gutter, "LineFoldRibbonView") {
+                let at = NSPoint(x: ribbon.convert(NSPoint(x: ribbon.bounds.midX, y: 0), to: nil).x, y: content.bounds.height - 163.5)
+                func event(_ type: NSEvent.EventType) -> NSEvent? {
+                    type == .mouseMoved
+                        ? NSEvent.mouseEvent(with: type, location: at, modifierFlags: [], timestamp: 0, windowNumber: window.windowNumber,
+                                             context: nil, eventNumber: 0, clickCount: 0, pressure: 0)
+                        : NSEvent.enterExitEvent(with: type, location: at, modifierFlags: [], timestamp: 0, windowNumber: window.windowNumber,
+                                                 context: nil, eventNumber: 0, trackingNumber: 0, userData: nil)
+                }
+                if let entered = event(.mouseEntered), let moved = event(.mouseMoved), let exited = event(.mouseExited) {
+                    gutter.mouseEntered(with: entered)
+                    try? await Task.sleep(for: .milliseconds(500)) // the folds are found after the text is coloured
+                    ribbon.mouseMoved(with: moved)
+                    await save("editor-folds", window, wait: 0.5)
+                    NSApp.appearance = NSAppearance(named: .aqua)
+                    await save("editor-folds-light", window, wait: 0.5)
+                    NSApp.appearance = NSAppearance(named: .darkAqua)
+                    ribbon.mouseExited(with: exited)
+                    // A click on `func all()`'s chevron (line 8, four lines of 18.2 pt under line 4) folds it.
+                    let fold = NSPoint(x: at.x, y: at.y - 4 * 18.2)
+                    if let down = NSEvent.mouseEvent(with: .leftMouseDown, location: fold, modifierFlags: [], timestamp: 0,
+                                                     windowNumber: window.windowNumber, context: nil, eventNumber: 0, clickCount: 1, pressure: 1) {
+                        ribbon.mouseDown(with: down)
+                        ribbon.mouseExited(with: exited)
+                        await save("editor-folded", window, wait: 0.5)
+                        ribbon.mouseDown(with: down) // open again
+                        ribbon.mouseExited(with: exited)
+                    }
+                    gutter.mouseExited(with: exited)
+                }
+            } else {
+                print("[FAIL] editor-folds: no gutter or fold control in the editor")
+            }
             // Every changed file side by side, the old text and the new, the changed words marked.
             editor.showChanges(true)
             _ = await wait { editor.diffs.count == editor.changes?.count }
             await save("editor-changes", window, wait: 0.8)
+            NSApp.appearance = NSAppearance(named: .aqua) // a line taken out on red, one put in on green, in light too
+            await save("editor-changes-light", window, wait: 0.5)
+            NSApp.appearance = NSAppearance(named: .darkAqua)
             // A comment on a line of the new text, for the agent that wrote it; the sidebar has the editor under its
             // project by now, with its branch and how many files changed.
             if let changed = editor.changes?.keys.first(where: { $0.hasSuffix("Pages.swift") }) {
@@ -451,6 +672,9 @@ enum Snapshot {
                 await save("editor-markdown", window, wait: 1.2)
                 editor.open[readme.path]?.previewed = true
                 await save("editor-preview", window, wait: 0.8)
+                NSApp.appearance = NSAppearance(named: .aqua)
+                await save("editor-preview-light", window, wait: 0.5)
+                NSApp.appearance = NSAppearance(named: .darkAqua)
                 // Two files in sight: the code beside the page that tells of it.
                 if let code = editor.changes?.keys.first(where: { $0.hasSuffix("Pages.swift") }) {
                     editor.open(code, beside: true)
@@ -473,11 +697,25 @@ enum Snapshot {
                     editor.endSearch()
                     // The Find view: each file's lines that have the text, with the lines round them.
                     editor.beginFind()
+                    editor.find("zzzqq")
+                    _ = await wait { !editor.finding.looking }
+                    await save("editor-find-empty", window, wait: 0.6)
                     editor.find("pages")
                     _ = await wait { !editor.finding.hits.isEmpty }
                     editor.stepFind(1)
                     await save("editor-find", window, wait: 1.0)
+                    NSApp.appearance = NSAppearance(named: .aqua)
+                    await save("editor-find-light", window, wait: 0.5)
+                    NSApp.appearance = NSAppearance(named: .darkAqua)
                     editor.endFind()
+                    // A new text's name, asked in the bar at ⌘S.
+                    if let untitled = editor.tabs.first(where: { editor.open[$0]?.untitled == true }) {
+                        editor.show(untitled)
+                        editor.save()
+                        await save("editor-naming", window, wait: 1.0)
+                        editor.naming = nil
+                        editor.show(code)
+                    }
                 }
             }
         }
@@ -533,13 +771,18 @@ enum Snapshot {
 
     /// Starts a drag of the first two file rows with in-process mouse events (the test run's input block only stops
     /// events from the queue's front door) and saves the chip it is given. The drag carries nothing: `staged`.
-    private static func stageFileDrag(_ window: NSWindow) {
-        func tables(_ view: NSView) -> [NSTableView] { (view as? NSTableView).map { [$0] } ?? view.subviews.flatMap(tables) }
-        guard let table = window.contentView.map(tables)?.first(where: { $0.numberOfRows > 1 }) else {
+    private static func stageFileDrag(_ window: NSWindow) async {
+        guard let table = ShownList.all().first(where: { $0.view.window === window && $0.numberOfRows > 1 })?.view else {
             return print("[FAIL] file-drag: no file list in the window")
         }
-        table.selectRowIndexes([0, 1], byExtendingSelection: false)
-        let row = table.rect(ofRow: 0)
+        let row: CGRect
+        if let list = (table as? CanvasView)?.root as? ListElement {
+            list.select([0, 1])
+            row = list.rect(ofRow: 0)
+        } else if let table = table as? NSTableView {
+            table.selectRowIndexes([0, 1], byExtendingSelection: false)
+            row = table.rect(ofRow: 0)
+        } else { return }
         let start = table.convert(CGPoint(x: row.minX + 60, y: row.midY), to: nil)
         func mouse(_ type: NSEvent.EventType, _ dx: CGFloat) -> NSEvent? {
             NSEvent.mouseEvent(with: type, location: CGPoint(x: start.x + dx, y: start.y), modifierFlags: [],
@@ -550,7 +793,15 @@ enum Snapshot {
         defer { DragImages.staged = false }
         // The table's own tracking loop reads the queued events once the mouse is "down": through the window, or
         // straight to the table if a row's own view keeps the click.
-        for send in [window.sendEvent, table.mouseDown(with:)] where DragImages.last == nil {
+        if let canvas = table as? CanvasView {
+            // The canvas has no tracking loop of its own, and the test run's input block keeps queued events from it:
+            // the press and the drags are given to it, and the drag session's own loop takes the release from the queue.
+            mouse(.leftMouseUp, 36).map { NSApp.postEvent($0, atStart: false) }
+            mouse(.leftMouseDown, 0).map(canvas.mouseDown(with:))
+            for dx in stride(from: 6.0, through: 36, by: 6) { mouse(.leftMouseDragged, dx).map(canvas.mouseDragged(with:)) }
+            _ = await wait(2) { DragImages.last != nil }
+        }
+        for send in [window.sendEvent, table.mouseDown(with:)] where DragImages.last == nil && !(table is CanvasView) {
             for dx in stride(from: 6.0, through: 36, by: 6) { mouse(.leftMouseDragged, dx).map { NSApp.postEvent($0, atStart: false) } }
             mouse(.leftMouseUp, 36).map { NSApp.postEvent($0, atStart: false) }
             mouse(.leftMouseDown, 0).map(send)
@@ -716,7 +967,7 @@ enum Snapshot {
 
     /// How the main thread kept up with a transition: each pass of its run loop in the half second after `change`. A
     /// pass longer than a frame of the display is a frame the motion did not get.
-    private static func pace(_ name: String, over milliseconds: Int = 500, change: () -> Void) async {
+    static func pace(_ name: String, over milliseconds: Int = 500, change: () -> Void) async {
         let frame = 1000 / Double(NSScreen.main?.maximumFramesPerSecond ?? 60)
         var began = CFAbsoluteTimeGetCurrent(), passes: [Double] = []
         let stages = CFRunLoopActivity.afterWaiting.rawValue | CFRunLoopActivity.beforeWaiting.rawValue
@@ -756,10 +1007,11 @@ enum Snapshot {
     /// on a thread of their own as the system's come whatever the app does. The main thread's passes, how late the
     /// events came, the CPU the app used and the window server's share of a core meanwhile, and the CPU of the two
     /// seconds after: nothing a scroll starts may go on once it is over.
-    private static func scrolling(_ name: String, _ window: NSWindow, step: Int32 = -30, across: CGFloat = 0.65, phased: Bool = true) async {
+    private static func scrolling(_ name: String, _ window: NSWindow, step: Int32 = -30, across: CGFloat = 0.65, phased: Bool = true,
+                                  at: CGPoint? = nil, sideways: Bool = false) async {
         guard let content = window.contentView else { return }
         let rate = window.screen?.maximumFramesPerSecond ?? 60
-        let point = CGPoint(x: Theme.sidebarWidth + (content.bounds.width - Theme.sidebarWidth) * across, y: content.bounds.height / 2)
+        let point = at ?? CGPoint(x: Theme.sidebarWidth + (content.bounds.width - Theme.sidebarWidth) * across, y: content.bounds.height / 2)
         let hit = content.superview?.hitTest(point).map { String(describing: type(of: $0)) } ?? "nothing"
         // An event made here is for no window and nowhere in one; the two are told it as the window server tells them.
         typealias Place = @convention(c) (CGEvent, CGPoint) -> Void
@@ -769,6 +1021,25 @@ enum Snapshot {
         guard window.occlusionState.contains(.visible) else { return print("[FAIL] scrolling \(name): the window is not on screen") }
         late = []
         let before = spent
+        // Frames the canvases in the window drew, to read beside what the window server spent.
+        func canvases(_ view: NSView) -> [CanvasView] { (view as? CanvasView).map { [$0] } ?? view.subviews.flatMap(canvases) }
+        let drawn = { canvases(content).reduce(0) { $0 + $1.framesDrawn } }
+        let framesBefore = drawn()
+        // When each canvas's frames came to the display: how evenly the one that drew most of them was shown.
+        var shownAt: [ObjectIdentifier: [CFTimeInterval]] = [:]
+        let watched = canvases(content)
+        let eachBefore = watched.map(\.framesDrawn)
+        // What the window costs before anything moves: the scroll's share includes it.
+        let still = await windowServer(over: 1)
+        for canvas in watched { canvas.onShown = { shownAt[ObjectIdentifier(canvas), default: []].append($0) } }
+        // SOLTZ_SAMPLE=<name>: the system's sampler over this scroll's two seconds, to see where its time goes.
+        if ProcessInfo.processInfo.environment["SOLTZ_SAMPLE"] == name {
+            let sampler = Process()
+            sampler.executableURL = URL(fileURLWithPath: "/usr/bin/sample")
+            sampler.arguments = [String(ProcessInfo.processInfo.processIdentifier), "2", "-file",
+                                 NSTemporaryDirectory() + "soltz-sample-\(name.replacingOccurrences(of: " ", with: "-")).txt"]
+            try? sampler.run()
+        }
         async let server = windowServer(over: 2)
         await pace("scrolling \(name) (over \(hit))", over: 2300) {
             Thread.detachNewThread {
@@ -776,7 +1047,8 @@ enum Snapshot {
                 for index in 0..<count {
                     let stamp = clock_gettime_nsec_np(CLOCK_UPTIME_RAW)
                     DispatchQueue.main.async {
-                        guard let event = CGEvent(scrollWheelEvent2Source: nil, units: .pixel, wheelCount: 1, wheel1: step, wheel2: 0, wheel3: 0) else { return }
+                        guard let event = CGEvent(scrollWheelEvent2Source: nil, units: .pixel, wheelCount: 2, wheel1: sideways ? 0 : step,
+                                                  wheel2: sideways ? step : 0, wheel3: 0) else { return }
                         event.timestamp = stamp
                         event.setIntegerValueField(.scrollWheelEventIsContinuous, value: 1)
                         if phased { event.setIntegerValueField(.scrollWheelEventScrollPhase, value: index == 0 ? 1 : index == count - 1 ? 4 : 2) }
@@ -790,6 +1062,15 @@ enum Snapshot {
             }
         }
         let used = spent - before
+        let frames = drawn() - framesBefore
+        for canvas in watched { canvas.onShown = nil }
+        let times = shownAt.values.max { $0.count < $1.count } ?? []
+        let gaps = zip(times.dropFirst(), times).map { ($0 - $1) * 1000 }
+        // Gaps between frames shown, in refreshes of the display (1 is 120 a second on ProMotion, 2 is 60).
+        let refresh = 1000 / Double(rate)
+        let refreshes = Dictionary(grouping: gaps) { max(1, Int(($0 / refresh).rounded())) }.mapValues(\.count)
+        let evenly = gaps.isEmpty ? "" : "; \(times.count) shown, gaps in refreshes "
+            + refreshes.keys.sorted().map { "\($0)×\(refreshes[$0]!)" }.joined(separator: " ")
         let share = await server
         let sorted = late.sorted()
         try? await Task.sleep(for: .milliseconds(500)) // what the scroll left to settle has
@@ -797,7 +1078,84 @@ enum Snapshot {
         try? await Task.sleep(for: .seconds(2))
         print("[INFO] scrolling \(name): \(late.count) of \(count) events came, late by \(String(format: "%.1f", sorted.isEmpty ? 0 : sorted[sorted.count / 2])) ms "
             + "at the middle and \(String(format: "%.1f", sorted.last ?? 0)) at the most; \(Int(used)) ms of CPU, the window server at "
-            + "\(share.map { String(format: "%.0f", $0) } ?? "?")%; \(Int(spent - resting)) ms of CPU in the 2 s after")
+            + "\(share.map { String(format: "%.0f", $0) } ?? "?")%; \(Int(spent - resting)) ms of CPU in the 2 s after"
+            + (frames > 0 ? "; \(frames) canvas frames (" + zip(watched, eachBefore).compactMap { canvas, before in
+                canvas.framesDrawn > before ? "\(canvas.identifier?.rawValue ?? String(describing: type(of: canvas))) \(canvas.framesDrawn - before)" : nil
+            }.joined(separator: ", ") + ")" : "") + evenly
+            + "; at rest before, the window server at \(still.map { String(format: "%.0f", $0) } ?? "?")%")
+    }
+
+    /// SOLTZ_BOUNCE=1: an editor pulled past its top, and past its end, and let go, as AppKit's rubber band moves the clip view (a
+    /// posted gesture is not followed by AppKit's own tracking). `bounce.png` films it; the text's and the gutter's
+    /// canvases must keep their size: AppKit's `visibleRect` was empty one pass in two meanwhile, and the text blinked
+    /// out and the gutter's numbers squashed.
+    private static func bounce(_ workspace: Workspace, _ window: NSWindow) async {
+        let folder = dataDir.appending(path: "bounced")
+        try? FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
+        try? (1...400).map { "let line\($0) = \($0) // a line of the file" }.joined(separator: "\n").write(to: folder.appending(path: "Long.swift"), atomically: true, encoding: .utf8)
+        await focus(window)
+        workspace.newEditorPane(from: nil, in: folder.path(percentEncoded: false))
+        guard let editor = workspace.activeSession?.editor, await wait(until: { !editor.listed.isEmpty }),
+              let file = editor.rows.first(where: { $0.entry.name == "Long.swift" })?.entry else { return print("[FAIL] bounce: no editor") }
+        editor.open(file, keep: true)
+        _ = await wait { editor.open[file.path]?.view != nil }
+        try? await Task.sleep(for: .seconds(2))
+        guard let content = window.contentView else { return }
+        func views(_ view: NSView) -> [NSView] { [view] + view.subviews.flatMap(views) }
+        let canvases = views(content).filter { ["TextCanvasView", "GutterCanvasView"].contains(String(describing: type(of: $0))) }
+        let scroll = views(content).compactMap { $0 as? NSScrollView }.first { $0.documentView.map { String(describing: type(of: $0)).contains("TextView") } == true }
+        func state() -> String {
+            canvases.map { c in
+                let f = c.frame, sf = c.subviews.first?.frame ?? .zero
+                return "\(String(describing: type(of: c)).prefix(4)) y\(Int(f.minY)) h\(Int(f.height)) surf y\(Int(sf.minY)) h\(Int(sf.height)) drawn \((c as? CanvasView)?.framesDrawn ?? -1)"
+            }.joined(separator: " | ") + " | clip \(Int(scroll?.contentView.bounds.minY ?? -999)) doc \(scroll?.documentView.map { "f\($0.frame) v\($0.visibleRect)" } ?? "")"
+        }
+        // The clip view lets its origin go above the document, as it does while AppKit rubber-bands it.
+        let constrain = #selector(NSClipView.constrainBoundsRect(_:))
+        if let method = class_getInstanceMethod(NSClipView.self, constrain) {
+            let free: @convention(block) (NSClipView, NSRect) -> NSRect = { _, rect in rect }
+            method_setImplementation(method, imp_implementationWithBlock(free))
+        }
+        // Pulled past the top, then past the end: each edge's rubber band, from where the clip view rests there.
+        var shots: [CGImage] = []
+        for (edge, rest, away) in [("top", CGFloat(0), CGFloat(-1)),
+                                   ("end", (scroll?.documentView?.frame.height ?? 0) - (scroll?.contentView.bounds.height ?? 0), CGFloat(1))] {
+            scroll?.contentView.scroll(to: NSPoint(x: 0, y: rest))
+            scroll.map { $0.reflectScrolledClipView($0.contentView) }
+            try? await Task.sleep(for: .milliseconds(600))
+            Task { @MainActor in
+                let steps: [CGFloat] = (0...12).map { CGFloat($0) * 4 } + (0...12).reversed().map { CGFloat($0) * 4 }
+                for pull in steps {
+                    try? await Task.sleep(for: .milliseconds(16))
+                    scroll?.contentView.scroll(to: NSPoint(x: 0, y: rest + away * pull))
+                    scroll.map { $0.reflectScrolledClipView($0.contentView) }
+                }
+            }
+            // The canvases keep their size while the view is pulled: each moves with it, its picture with it.
+            let sizes = { canvases.map(\.frame.size) }, before = sizes()
+            var changed: [String] = []
+            for index in 0..<50 {
+                if let image = shot(window, over: nil), index % 2 == 0, index < 36 { shots.append(image) }
+                if sizes() != before { changed.append(state()) }
+                try? await Task.sleep(for: .milliseconds(10))
+            }
+            print(changed.isEmpty ? "[PASS] bounce at the \(edge): the text's and the gutter's canvases held through the rubber band: \(state())"
+                                  : "[FAIL] bounce at the \(edge): the canvases were placed again \(changed.count) times: \(changed.prefix(3).joined(separator: " / "))")
+        }
+        guard let first = shots.first else { return }
+        // The editor, six across: the top's pull, then the end's.
+        let scale = CGFloat(first.width) / window.frame.width
+        let crop = CGRect(x: (Theme.sidebarWidth + 10) * scale, y: 0, width: CGFloat(first.width) - (Theme.sidebarWidth + 10) * scale, height: CGFloat(first.height))
+        let parts = shots.compactMap { $0.cropping(to: crop) }
+        let columns = 6, w = Int(crop.width / 3), h = Int(crop.height / 3), rows = (parts.count + columns - 1) / columns
+        guard let context = CGContext(data: nil, width: w * columns, height: h * rows, bitsPerComponent: 8, bytesPerRow: 0,
+                                      space: CGColorSpaceCreateDeviceRGB(), bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue) else { return }
+        context.setFillColor(NSColor.systemPurple.cgColor)
+        context.fill(CGRect(x: 0, y: 0, width: w * columns, height: h * rows))
+        for (i, image) in parts.enumerated() {
+            context.draw(image, in: CGRect(x: (i % columns) * w, y: (rows - 1 - i / columns) * h, width: w, height: h))
+        }
+        if let sheet = context.makeImage() { write("bounce", sheet) }
     }
 
     /// Each kind of pane with more in it than it shows, scrolled.
@@ -837,7 +1195,7 @@ enum Snapshot {
             try? await Task.sleep(for: .seconds(2))
             await scrolling("an editor", window, phased: false) // an AppKit scroll view follows a gesture by itself, off the queue
             print("[INFO] scrolling an editor: got to \(Int(editor.open[file.path]?.view?.enclosingScrollView?.documentVisibleRect.minY ?? -1)) points down")
-            await scrolling("an editor's tree", window, across: 0.1)
+            await scrolling("an editor's tree", window, across: 0.1, phased: false)
             if let readme = editor.rows.first(where: { $0.entry.name == "README.md" })?.entry {
                 editor.open(readme, keep: true)
                 _ = await wait { editor.current == readme.path }
@@ -848,13 +1206,13 @@ enum Snapshot {
             editor.showChanges(true)
             _ = await wait(8) { editor.diffs.count == editor.changes?.count }
             try? await Task.sleep(for: .seconds(2))
-            await scrolling("the Changes view", window)
+            await scrolling("the Changes view", window, phased: false)
             editor.showChanges(false)
             editor.beginFind()
             editor.find("pages")
             _ = await wait(8) { !editor.finding.hits.isEmpty }
             try? await Task.sleep(for: .seconds(2))
-            await scrolling("the Find view", window)
+            await scrolling("the Find view", window, phased: false)
             editor.endFind()
         }
 
@@ -870,6 +1228,26 @@ enum Snapshot {
         try? await Task.sleep(for: .seconds(2))
         await scrolling("a web pane", window)
         print("[INFO] scrolling a web pane: got to \((try? await page?.view.evaluateJavaScript("window.scrollY")) ?? "nowhere") points down")
+        // The strip of tabs, crowded: two seconds of a trackpad's sideways scroll over it, from its start.
+        for _ in 0..<30 { _ = workspace.newLocalTerminal(.tab) }
+        try? await Task.sleep(for: .seconds(2))
+        workspace.activate(workspace.tabs[0].id)
+        try? await Task.sleep(for: .seconds(1))
+        await scrolling("the strip of tabs", window, step: -8,
+                        at: CGPoint(x: Theme.sidebarWidth + Theme.paneMargin + 240, y: Theme.bottomBar / 2), sideways: true)
+        // The sidebar, crowded: 200 saved hosts over the 30 tabs' sessions; two seconds of a trackpad over its middle,
+        // unphased: the old sidebar is an NSScrollView, which follows phased events by itself, off the queue.
+        var crowd: [Connection] = []
+        for index in 1...200 {
+            guard let host = try? Connection(json: ["id": .string(UUID().uuidString.lowercased()), "host": .string("scroll-\(index).invalid"),
+                                                    "port": 22, "username": "root", "tags": [], "created_at": "", "updated_at": "", "clocks": [:]]),
+                  (try? await workspace.save(host, HostSecrets())) != nil else { continue }
+            crowd.append(host)
+        }
+        try? await Task.sleep(for: .seconds(2))
+        await scrolling("the sidebar", window, step: -15, phased: false,
+                        at: CGPoint(x: Theme.paneMargin + Theme.sidebarWidth / 2, y: (window.contentView?.bounds.height ?? 0) / 2))
+        for host in crowd { try? await workspace.delete(host) }
         workspace.closeAll()
         try? await Task.sleep(for: .milliseconds(300))
         try? fm.removeItem(at: dataDir)

@@ -166,21 +166,3 @@ final class TreeHost: FileProvider, @unchecked Sendable {
         #expect(host.listed.all == ["/srv", "/srv/app"])
     }
 }
-
-/// The sheet as a PNG beside the Files screen's (see `Snapshots`); it needs a window server, so only when asked.
-@MainActor
-@Suite(.enabled(if: ProcessInfo.processInfo.environment["SOLTZ_SNAPSHOTS"] != nil))
-struct FileSearchSnapshots {
-    @Test func sheet() async throws {
-        try FileManager.default.createDirectory(at: Snapshots.out, withIntermediateDirectories: true)
-        let host = TreeHost(["/var/www/logs/", "/var/www/deploy.log", "/var/www/releases/42/storage/logs/laravel.log",
-                             "/var/www/releases/42/app/Logger.php", "/var/www/shared/catalog.json"])
-        for (query, name) in [("log", "search"), ("nothing-here", "search-empty")] {
-            let sheet = FileSearchSheet(provider: host, root: "/var/www", showHidden: false, query: query) { _ in }
-            for dark in [true, false] {
-                try await Snapshots.render(sheet, size: CGSize(width: 552, height: 472), dark: dark, selectFirstRows: false,
-                                           to: Snapshots.out.appending(path: "\(name)-\(dark ? "dark" : "light").png"))
-            }
-        }
-    }
-}

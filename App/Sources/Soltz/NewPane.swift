@@ -97,21 +97,3 @@ final class MenuAction: NSObject {
     @MainActor @objc func run() { action() }
 }
 
-/// The choices as the items of a menu: a `Menu`'s, or a context menu's.
-struct NewItems: View {
-    var source: TerminalSession?
-    var project: Project?
-    var host: String?
-    var placement = Placement.tab
-    @Environment(Workspace.self) private var workspace
-
-    var body: some View {
-        ForEach(workspace.newChoices(from: source, in: project, on: host, placement)) { choice in
-            if choice.parted { Divider() }
-            Button(action: choice.run) {
-                Label(choice.title, systemImage: choice.symbol)
-            }
-            .disabled(!choice.enabled)
-        }
-    }
-}

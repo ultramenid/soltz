@@ -29,6 +29,7 @@ extension TextSelectionManager {
                 modifySelection: modifySelection
             )
         }
+        mergeSelections()
         updateSelectionViews()
         delegate?.setNeedsDisplay()
         NotificationCenter.default.post(Notification(name: Self.selectionChangedNotification, object: self))

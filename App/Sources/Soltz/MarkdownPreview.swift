@@ -1,7 +1,5 @@
 // SPDX-License-Identifier: AGPL-3.0-only
-import AppKit
-import SoltzLanguages
-import SwiftUI
+import Foundation
 
 /// A Markdown text as its blocks: Foundation reads it (GitHub's flavour: tables, struck text), and says of each run
 /// of text which paragraph, list item, table cell or code block it is in.
@@ -86,83 +84,5 @@ enum Markdown {
             blocks[index].text.removeSubrange(text.startIndex..<text.index(text.startIndex, offsetByCharacters: 4))
         }
         return blocks
-    }
-}
-
-/// A Markdown file as it reads (⇧⌘V in the editor): headings, lists and tasks, quotes, tables, code coloured as its
-/// language, pictures of this Mac and the web, on the glass as the code is. A link is `open`'s to take, else the
-/// system's.
-struct MarkdownPreview: View {
-    let text: String
-    /// The code's font.
-    let font: NSFont
-    /// Where the file's own pictures are: nil on a host, whose pictures are not fetched.
-    var folder: URL?
-    let open: (URL) -> Bool
-    @Environment(\.colorScheme) private var scheme
-
-    var body: some View {
-        ScrollView {
-            LazyVStack(alignment: .leading, spacing: 10) {
-                ForEach(Markdown.blocks(text)) { block in
-                    HStack(alignment: .firstTextBaseline, spacing: 6) {
-                        if block.depth > 0 { Text(block.marker ?? "").foregroundStyle(.secondary).frame(width: 20, alignment: .trailing) }
-                        content(block).frame(maxWidth: .infinity, alignment: .leading)
-                    }
-                    .padding(.leading, CGFloat(max(0, block.depth - 1)) * 20 + (block.quoted ? 12 : 0))
-                    .overlay(alignment: .leading) { if block.quoted { Rectangle().fill(.tertiary).frame(width: 3) } }
-                }
-            }
-            .font(.body)
-            .textSelection(.enabled)
-            .frame(maxWidth: 760, alignment: .leading)
-            .padding(.horizontal, 20)
-            .padding(.vertical, 12)
-            .frame(maxWidth: .infinity)
-        }
-        .environment(\.openURL, OpenURLAction { open($0) ? .handled : .systemAction })
-    }
-
-    @ViewBuilder private func content(_ block: Markdown.Block) -> some View {
-        switch block.kind {
-        case .rule:
-            Rectangle().fill(.separator).frame(height: 1)
-        case .heading(let level):
-            Text(block.text).font(([.title, .title2, .title3] as [Font])[min(level, 3) - 1].weight(.semibold)).padding(.top, level < 3 ? 8 : 2)
-        case .code(let hint):
-            ScrollView(.horizontal) { Text(code(String(block.text.characters), hint)).fixedSize() }
-                .scrollIndicators(.never)
-                .padding(10)
-                .background(.fill.quaternary, in: .rect(cornerRadius: 8, style: .continuous))
-        case .table:
-            Grid(alignment: .leading, horizontalSpacing: 16, verticalSpacing: 6) {
-                ForEach(block.cells.indices, id: \.self) { row in
-                    GridRow {
-                        ForEach(block.cells[row].indices, id: \.self) { Text(block.cells[row][$0]).fontWeight(row == 0 ? .semibold : .regular) }
-                    }
-                    if row == 0 { Rectangle().fill(.separator).frame(height: 1) }
-                }
-            }
-        case .paragraph:
-            if let image = block.image, let url = image.scheme == nil ? folder?.appending(path: image.relativePath) : image {
-                AsyncImage(url: url) { $0.resizable().scaledToFit() } placeholder: { Text(block.text).foregroundStyle(.secondary) }
-                    .frame(maxWidth: 600, alignment: .leading)
-            } else {
-                Text(block.text)
-            }
-        }
-    }
-
-    /// A code block coloured as the language its fence names, by the name or by a file's ending (`swift`, `sh`).
-    private func code(_ text: String, _ hint: String?) -> AttributedString {
-        var lines = text.split(separator: "\n", omittingEmptySubsequences: false).map(String.init)
-        if lines.last == "" { lines.removeLast() }
-        let name = hint?.lowercased() ?? ""
-        let language = CodeLanguage.allLanguages.first { $0.id.rawValue == name || $0.extensions.contains(name) } ?? .plainText
-        let marks = FileDiff.marks(lines, language), theme = EditorPalette.theme(dark: scheme == .dark)
-        return lines.indices.reduce(into: AttributedString()) { whole, index in
-            if index > 0 { whole += AttributedString("\n") }
-            whole += FileDiff.text(lines[index], marks[index], theme: theme, font: font)
-        }
     }
 }

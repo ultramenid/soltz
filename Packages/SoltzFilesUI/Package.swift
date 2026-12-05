@@ -6,8 +6,9 @@ let package = Package(
     name: "SoltzFilesUI",
     platforms: [.macOS("27.0")],
     products: [.library(name: "SoltzFilesUI", targets: ["SoltzFilesUI"])],
+    dependencies: [.package(path: "../SoltzCanvas")],
     targets: [
-        .target(name: "SoltzFilesUI"),
+        .target(name: "SoltzFilesUI", dependencies: [.product(name: "SoltzCanvas", package: "SoltzCanvas")]),
         .testTarget(
             name: "SoltzFilesUITests",
             dependencies: ["SoltzFilesUI"],

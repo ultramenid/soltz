@@ -18,6 +18,8 @@ public struct FilesStyle: Sendable {
     public var fieldRadius: CGFloat
     /// How the transfers card arrives and leaves; nil does not animate.
     public var motion: Animation?
+    /// The pane is its own glass card; false where the app draws the card round it.
+    public var glass = true
 
     public init(row: Font = .callout, detail: Font = .caption, title: Font = .headline, cardRadius: CGFloat = 16, gap: CGFloat = 10,
                 fieldHeight: CGFloat = 26, fieldRadius: CGFloat = 8, motion: Animation? = nil) {

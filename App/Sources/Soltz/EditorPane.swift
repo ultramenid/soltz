@@ -51,7 +51,7 @@ extension Workspace {
     func edit(_ paths: [String], from files: TerminalSession) {
         guard !paths.isEmpty else { return }
         let open = sessions.values.first { other in
-            guard let page = other.editor, other.args != nil, other.hostID == files.hostID, !other.ended else { return false }
+            guard let page = other.editor, other.args != nil, other.hostID == files.hostID, !other.ended, !page.root.isEmpty else { return false } // "" is not yet read: "/" would take every path
             return paths.allSatisfy { $0.hasPrefix(page.root.hasSuffix("/") ? page.root : page.root + "/") }
         }
         guard let open, let page = open.editor else {
@@ -105,7 +105,7 @@ extension EditorPage {
 }
 
 /// The last part of a path: a file's or a folder's own name.
-private func fileName(_ path: String) -> String { (path as NSString).lastPathComponent }
+func fileName(_ path: String) -> String { (path as NSString).lastPathComponent }
 
 /// How the editor asks git: this Mac's own, or the host's over the editor's connection. Nil when there is no git
 /// there or the folder is in no repository.
@@ -537,8 +537,9 @@ final class EditorPage {
     /// The editor's own keys, before the menus have them: ⌥Z wraps lines or not, ⇧⌘V shows a Markdown file as it
     /// reads, ⌥⌘ with an arrow goes to the tab on that side (Zed's and VS Code's keys for each), ⌘\ puts the file
     /// used before this one beside it and ⇧⌘\ shows this one alone, ⌘P opens a file by its name, ⇧⌘F finds text in the
-    /// folder's files, and ⌘D in the text
-    /// selects the next place the selected text is (a split of the pane from everywhere else).
+    /// folder's files, and in the text VS Code's cursors: ⌘D selects the next place the selected text is (a split of
+    /// the pane from everywhere else), ⌘U takes the last one back, ⇧⌘L selects every place, ⌥⌘↑ and ⌥⌘↓ add a cursor
+    /// on the line above or below, and Escape leaves one.
     func takes(_ event: NSEvent) -> Bool {
         let flags = event.modifierFlags.intersection([.command, .option, .shift, .control])
         let key = event.charactersIgnoringModifiers?.lowercased()
@@ -552,12 +553,47 @@ final class EditorPage {
             beginSearch()
         } else if flags == [.command, .shift], key == "f" {
             beginFind()
-        } else if flags == .command, key == "d", showsFile, let view = current.flatMap({ open[$0] })?.view, view.window?.firstResponder === view {
+        } else if flags == .command, key == "d", let view = typingView {
             // ⌘D: the word at the cursor, then the next place the same text is, each one more cursor to type at.
-            let ranges = Self.selectingNext(in: view.textStorage.string as NSString, view.selectionManager.textSelections.map(\.range))
+            let selected = view.selectionManager.textSelections.map(\.range)
+            // A run of ⌘D begun at a cursor finds whole words only, as VS Code's: `foo` is not in `foobar`.
+            if selected != nextSteps.last?.after { (nextSteps, nextWhole) = ([], selected.contains { $0.length == 0 }) }
+            let ranges = Self.selectingNext(in: view.textStorage.string as NSString, selected, wholeWord: nextWhole)
             view.selectionManager.setSelectedRanges(ranges)
-            if let last = ranges.last { view.scrollToRange(last, center: false) }
-            view.needsDisplay = true
+            let after = view.selectionManager.textSelections.map(\.range)
+            if after != selected { nextSteps.append((selected, after)) }
+            // As little scroll as brings the new one in, with lines round it: `scrollToRange` put it at the view's top
+            // left corner, the text jumping sideways, and a redraw of the whole view made each press flicker.
+            if let last = ranges.last, let rect = view.layoutManager.rectForOffset(last.location) {
+                view.scrollToVisible(rect.insetBy(dx: -48, dy: -3 * rect.height))
+            }
+        } else if flags == .command, key == "u", let view = typingView {
+            // ⌘U: the last ⌘D taken back, while the selections are still what it made.
+            if let last = nextSteps.last, view.selectionManager.textSelections.map(\.range) == last.after {
+                nextSteps.removeLast()
+                view.selectionManager.setSelectedRanges(last.before)
+            }
+        } else if flags == [.command, .shift], key == "l", let view = typingView {
+            let selected = view.selectionManager.textSelections.map(\.range)
+            view.selectionManager.setSelectedRanges(Self.selectingAll(in: view.textStorage.string as NSString, selected, wholeWord: selected.contains { $0.length == 0 }))
+        } else if flags == [.command, .option], event.specialKey == .upArrow || event.specialKey == .downArrow, let view = typingView {
+            // A cursor at the same place on the line above or below each, where there is such a line.
+            let up = event.specialKey == .upArrow, ranges = view.selectionManager.textSelections.map(\.range)
+            let added = ranges.compactMap { range -> NSRange? in
+                guard let rect = view.layoutManager.rectForOffset(range.location),
+                      let offset = view.layoutManager.textOffsetAtPoint(CGPoint(x: rect.minX, y: up ? rect.midY - rect.height : rect.midY + rect.height)),
+                      let landed = view.layoutManager.rectForOffset(offset), up ? landed.midY < rect.minY : landed.midY > rect.maxY else { return nil }
+                return NSRange(location: offset, length: 0)
+            }
+            view.selectionManager.setSelectedRanges(ranges + added)
+            if let edge = (up ? added.min { $0.location < $1.location } : added.max { $0.location < $1.location }),
+               let rect = view.layoutManager.rectForOffset(edge.location) {
+                view.scrollToVisible(rect.insetBy(dx: -48, dy: -rect.height))
+            }
+        } else if event.keyCode == 53, flags.isEmpty, let view = typingView, let first = view.selectionManager.textSelections.first,
+                  view.selectionManager.textSelections.count > 1 {
+            // Escape with several cursors leaves the first; with one it goes on (to completions, the find bar).
+            view.selectionManager.setSelectedRange(first.range)
         } else if flags == [.command, .option], event.specialKey == .leftArrow || event.specialKey == .rightArrow, !tabs.isEmpty {
             step(event.specialKey == .leftArrow ? -1 : 1)
         } else {
@@ -566,13 +602,34 @@ final class EditorPage {
         return true
     }
 
+    /// The text view of the file shown, while it has the keys.
+    private var typingView: TextView? {
+        guard showsFile, let view = current.flatMap({ open[$0] })?.view, view.window?.firstResponder === view else { return nil }
+        return view
+    }
+
+    /// Each ⌘D of the run, for ⌘U: the selections before it and those it made.
+    @ObservationIgnored private var nextSteps: [(before: [NSRange], after: [NSRange])] = []
+    /// The run began at a cursor, so finds whole words.
+    @ObservationIgnored private var nextWhole = false
+
+    private nonisolated static func inWord(_ text: NSString, _ index: Int) -> Bool {
+        let word = CharacterSet.alphanumerics.union(CharacterSet(charactersIn: "_"))
+        return index >= 0 && index < text.length && UnicodeScalar(text.character(at: index)).map(word.contains) == true
+    }
+
+    /// Whether a place found is a word of its own, nothing of a word on either side.
+    private nonisolated static func isWhole(_ text: NSString, _ found: NSRange) -> Bool {
+        !inWord(text, found.location - 1) && !inWord(text, NSMaxRange(found))
+    }
+
     /// The selections after ⌘D: a cursor takes the word it is in or after; with text selected, the next place the
-    /// last selection's text is, round the end to the start, is selected too. Unchanged when there is no other.
-    nonisolated static func selectingNext(in text: NSString, _ selected: [NSRange]) -> [NSRange] {
+    /// last selection's text is, round the end to the start, is selected too (with `wholeWord`, only where it is a
+    /// word of its own). Unchanged when there is no other.
+    nonisolated static func selectingNext(in text: NSString, _ selected: [NSRange], wholeWord: Bool = false) -> [NSRange] {
         guard let last = selected.max(by: { $0.location < $1.location }) else { return selected }
         if selected.contains(where: { $0.length == 0 }) {
-            let word = CharacterSet.alphanumerics.union(CharacterSet(charactersIn: "_"))
-            func inWord(_ index: Int) -> Bool { index >= 0 && index < text.length && UnicodeScalar(text.character(at: index)).map(word.contains) == true }
+            func inWord(_ index: Int) -> Bool { Self.inWord(text, index) }
             return selected.map { range in
                 guard range.length == 0 else { return range }
                 var start = range.location, end = range.location
@@ -588,12 +645,27 @@ final class EditorPage {
             if found.location == NSNotFound {
                 if wrapped { return selected }
                 (from, wrapped) = (0, true)
-            } else if selected.contains(where: { NSIntersectionRange($0, found).length > 0 }) {
+            } else if selected.contains(where: { NSIntersectionRange($0, found).length > 0 }) || (wholeWord && !isWhole(text, found)) {
                 if wrapped, found.location >= last.location { return selected }
                 from = NSMaxRange(found)
             } else {
                 return selected + [found]
             }
+        }
+    }
+
+    /// The selections after ⇧⌘L: every place the last selection's text is (a cursor takes its word first, as ⌘D's
+    /// does), with `wholeWord` only where it is a word of its own.
+    nonisolated static func selectingAll(in text: NSString, _ selected: [NSRange], wholeWord: Bool = false) -> [NSRange] {
+        let words = selectingNext(in: text, selected)
+        guard let last = words.max(by: { $0.location < $1.location }), last.length > 0 else { return words }
+        let needle = text.substring(with: last)
+        var all: [NSRange] = [], from = 0
+        while true {
+            let found = text.range(of: needle, options: [], range: NSRange(location: from, length: text.length - from))
+            guard found.location != NSNotFound else { return all }
+            if !wholeWord || isWhole(text, found) { all.append(found) }
+            from = NSMaxRange(found)
         }
     }
 
@@ -642,7 +714,13 @@ final class EditorPage {
     // MARK: - Git
 
     /// Which files changed since the last commit, and the shown file's diff when it is asked for.
+    /// Which ask of git is the latest: two can be in flight (the pane got the keys while an agent stopped), and the
+    /// one that started first must not write its older answer over the newer one's.
+    @ObservationIgnored private var gitAsked = 0
+
     func refreshGit() async {
+        gitAsked += 1
+        let asked = gitAsked
         if top == nil {
             let found = await git.run(["rev-parse", "--show-toplevel"], root)?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
             // A filter the repository's own config names is a program git runs on status and diff (`GitRunner.safe`):
@@ -651,15 +729,44 @@ final class EditorPage {
             top = filtered ? "" : found
         }
         guard let top, !top.isEmpty, let status = await git.run(["status", "--porcelain=v1", "-z", "--branch", "--untracked-files=all", "--ignore-submodules=all"], top) else {
-            (changes, branch, ignored) = (nil, nil, [])
+            if asked == gitAsked { (changes, branch, ignored) = (nil, nil, []) }
             return
         }
+        guard asked == gitAsked else { return } // a newer ask is under way: its answer is the one to keep
         changes = Self.parseStatus(status, top: top)
         branch = Self.parseBranch(status)
-        lines = Workspace.parseLines(await git.run(Workspace.numstat, top) ?? "")
+        let numbers = Workspace.parseLines(await git.run(Workspace.numstat, top) ?? "")
+        guard asked == gitAsked else { return }
+        lines = numbers
         let left = await git.run(["ls-files", "--others", "--ignored", "--exclude-standard", "--directory", "-z"], top) ?? ""
+        guard asked == gitAsked else { return }
         ignored = Set(left.split(separator: "\0").map { top + "/" + $0.trimmingCharacters(in: CharacterSet(charactersIn: "/")) })
-        diffs = [:]
+        if showsChanges { await loadDiffs(top, asked) } else { diffs = [:] }
+    }
+
+    /// Every changed file's diff, read as the Changes tab opens or is refreshed, not as its row comes in sight: read so,
+    /// each file grew from a note to its rows under the fingers and the list was made again mid-scroll. A diff not had
+    /// yet shows as it comes; the ones shown stay until all are read, and one whose text is the same is kept (with what
+    /// `reveal` showed of it), so a refresh moves nothing.
+    private func loadDiffs(_ top: String, _ asked: Int) async {
+        // shortcut: past 64 files the rest are read as they come in sight, as before; raise it if big reviews lag.
+        let paths = (changes ?? [:]).keys.sorted().prefix(64).filter { $0.hasPrefix(top + "/") }
+        var read: [String: FileDiff] = [:]
+        await withTaskGroup(of: (String, FileDiff).self) { group in
+            var next = paths.makeIterator()
+            func add() { if let path = next.next() { group.addTask { (path, await self.readDiff(path, top)) } } }
+            for _ in 0..<4 { add() } // a host answers each over its connection: a few at once, not all
+            for await (path, diff) in group {
+                read[path] = diff
+                if asked == gitAsked, diffs[path] == nil { diffs[path] = diff }
+                add()
+            }
+        }
+        guard asked == gitAsked else { return }
+        for (path, diff) in read {
+            if let kept = diffs[path], kept.rows == diff.rows, kept.old.lines == diff.old.lines, kept.new.lines == diff.new.lines { read[path] = kept }
+        }
+        diffs = read
     }
 
     /// `git status --porcelain=v1 -z`: `XY path`, NUL after each, and a rename's old path as one more. Both sides
@@ -750,7 +857,7 @@ final class EditorPage {
         return false
     }
 
-    /// The Changes tab: what git says now, each changed file's diff read as its place comes in sight.
+    /// The Changes tab: what git says now, and every changed file's diff (`loadDiffs`).
     func showChanges(_ on: Bool) {
         showsChanges = on
         guard on else { return }
@@ -762,6 +869,11 @@ final class EditorPage {
     /// (`reveal`). A file git does not have yet is all added.
     func loadDiff(_ path: String) async {
         guard diffs[path] == nil, let top, !top.isEmpty, path.hasPrefix(top + "/") else { return }
+        let diff = await readDiff(path, top)
+        if diffs[path] == nil { diffs[path] = diff }
+    }
+
+    private func readDiff(_ path: String, _ top: String) async -> FileDiff {
         let relative = String(path.dropFirst(top.count + 1))
         let text = await git.run(["diff", "--no-color", "--no-ext-diff", "--no-textconv", "-U\(FileDiff.whole)", "HEAD", "--", relative], top) ?? ""
         var diff = FileDiff.parse(text)
@@ -770,7 +882,7 @@ final class EditorPage {
             diff = FileDiff(added: text)
         }
         let language = CodeLanguage.detect(fileName: fileName(path)), plain = diff
-        diffs[path] = await Task.detached { plain.coloured(as: language) }.value
+        return await Task.detached { plain.coloured(as: language) }.value
     }
 
     /// Shows `FileDiff.step` more lines of the file above or below a row of its diff.
@@ -1072,53 +1184,34 @@ private final class EditorWatcher: @preconcurrency TextViewCoordinator {
 struct EditorPane: View {
     let session: TerminalSession
     let page: EditorPage
-    /// The pane's own buttons (split, maximize, close).
-    let buttons: AnyView
     @Environment(\.colorScheme) private var scheme
 
     var body: some View {
         let offline = !session.isAttached || session.ended
         VStack(spacing: 0) {
-            header
+            EditorHeaderCanvas(session: session, page: page)
             HStack(spacing: 0) {
                 if page.showsTree {
                     EditorTree(page: page).frame(width: 220)
                     Rectangle().fill(.separator).frame(width: 1).padding(.vertical, 4)
                 }
                 VStack(spacing: 0) {
-                    if !page.tabs.isEmpty { EditorTabs(page: page) }
+                    if !page.tabs.isEmpty { EditorTabsCanvas(page: page) }
                     content.frame(maxWidth: .infinity, maxHeight: .infinity)
                 }
             }
             .padding(.horizontal, 8)
             .opacity(offline ? 0 : 1)
-            EditorBar(page: page).opacity(offline ? 0 : 1)
+            EditorBarCanvas(page: page).opacity(offline ? 0 : 1)
         }
         .overlay(alignment: .bottomLeading) {
-            if !offline, page.search != nil { EditorSearchResults(page: page).padding(.leading, 8).padding(.bottom, EditorBar.height + 4) }
+            if !offline, page.search != nil {
+                EditorSearchResultsCanvas(page: page)
+                    .padding(.leading, 8).padding(.bottom, EditorBar.height + 4)
+            }
         }
-        .glassEffect(.regular, in: .rect(cornerRadius: Theme.paneRadius, style: .continuous))
         // A host's editor reads its files once its connection is up.
         .onChange(of: session.isAttached, initial: true) { if session.isAttached { page.start() } }
-    }
-
-    private var header: some View {
-        let name = session.name ?? fileName(page.root)
-        let file = page.current.map { page.open[$0] } ?? nil
-        return HStack(spacing: 6) {
-            Label(name, systemImage: TerminalSession.editorSymbol).font(Theme.chromeStrong).lineLimit(1)
-                .contentShape(.rect)
-                .draggable(Dragged(kind: .pane, id: session.id)) { DragChip(title: name, systemImage: TerminalSession.editorSymbol) }
-            if let file {
-                Text(Self.relative(file.path, to: page.root) + (file.dirty ? " ●" : ""))
-                    .font(Theme.chromeRegular).foregroundStyle(.secondary).lineLimit(1).truncationMode(.head)
-            }
-            Spacer(minLength: 2)
-            buttons
-        }
-        .padding(.leading, 12)
-        .padding(.trailing, 4)
-        .frame(height: Theme.paneHeader)
     }
 
     @ViewBuilder private var content: some View {
@@ -1142,14 +1235,14 @@ struct EditorPane: View {
 
     @ViewBuilder private func column(_ path: String, _ file: OpenFile) -> some View {
         if file.previewed {
-            MarkdownPreview(text: file.text.string, font: EditorPalette.font(page.font),
-                            folder: session.args == nil ? URL(filePath: path).deletingLastPathComponent() : nil) { link in
-                // A link to a file beside this one opens it here; any other is the system's to open.
+            MarkdownCanvas(text: file.text.string, font: EditorPalette.font(page.font),
+                           folder: session.args == nil ? URL(filePath: path).deletingLastPathComponent() : nil,
+                           attend: { page.attend(path) }) { link in
+                // As the preview's: a link to a file beside this one opens it here; any other is the system's to open.
                 guard link.scheme == nil, !link.path.isEmpty else { return false }
                 page.open(URL(filePath: link.path, relativeTo: URL(filePath: path).deletingLastPathComponent()).standardizedFileURL.path, keep: true)
                 return true
             }
-            .simultaneousGesture(TapGesture().onEnded { page.attend(path) }) // it has no text view to say it was clicked in
             .id(path)
         } else {
             SourceEditor(file.text, language: file.language,
@@ -1157,7 +1250,7 @@ struct EditorPane: View {
                             appearance: .init(theme: EditorPalette.theme(dark: scheme == .dark), useThemeBackground: true,
                                               font: EditorPalette.font(page.font), lineHeightMultiple: page.font.lineHeight,
                                               wrapLines: page.wraps ?? file.wrapsItself),
-                            peripherals: .init(showMinimap: false)),
+                            peripherals: .init(showMinimap: false)), // folds: a chevron by the number (LineFoldRibbonView+Draw)
                          state: Binding(get: { file.state }, set: { file.state = $0 }), undoManager: file.undo,
                          coordinators: [EditorWatcher(file, page)])
                 .id(path)
@@ -1175,260 +1268,16 @@ struct EditorPane: View {
 private struct EditorTree: View {
     let page: EditorPage
 
+    // On the canvas (`EditorTreeCanvas`): what its rows show is read here, so that a change of it updates the list.
     var body: some View {
-        ScrollView {
-            LazyVStack(alignment: .leading, spacing: 0) {
-                ForEach(page.rows, id: \.entry.path) { row in
-                    EditorTreeRow(page: page, entry: row.entry, depth: row.depth)
-                }
-            }
-            .padding(.vertical, 4)
-        }
-        .scrollIndicators(.never)
+        EditorTreeCanvas(page: page, rows: page.rows, shown: page.showsFile ? page.current : nil, changes: page.changes,
+                         ignored: page.ignored, dirty: Set(page.open.values.filter(\.dirty).map(\.path)))
     }
 }
 
-private struct EditorTreeRow: View {
-    let page: EditorPage
-    let entry: FileEntry
-    let depth: Int
-    @ViewState private var hovering = false
-
-    static let indent: CGFloat = 14, icon: CGFloat = 16, height: CGFloat = 22
-
-    var body: some View {
-        let change = page.change(of: entry)
-        let ignored = change == nil && page.isIgnored(entry)
-        let shown = page.current == entry.path && page.showsFile
-        let open = entry.isDir && page.expanded.contains(entry.path)
-        HStack(spacing: 6) {
-            Image(systemName: FileIcon.symbol(for: entry.name, folder: entry.isDir, open: open))
-                .font(.system(size: 11)).foregroundStyle(.secondary).frame(width: Self.icon)
-            Text(entry.name).lineLimit(1).truncationMode(.middle)
-                // Zed's: a file unchanged is muted, so one changed stands out; the file shown is in full.
-                .foregroundStyle(change.map { AnyShapeStyle($0.color) } ?? AnyShapeStyle(ignored ? GitChange.ignored : shown ? .primary : .secondary))
-            if page.open[entry.path]?.dirty == true { Text("●").font(Theme.caption).foregroundStyle(.secondary) }
-            Spacer(minLength: 4)
-            if let change {
-                Text(entry.isDir ? "•" : change.letter).font(Theme.chromeStrong).foregroundStyle(change.color)
-                    .opacity(entry.isDir ? 0.5 : 1)
-            }
-        }
-        .font(Theme.body)
-        .padding(.leading, 6 + CGFloat(depth) * Self.indent)
-        .padding(.trailing, 8)
-        .frame(height: Self.height)
-        .background(alignment: .leading) {
-            // A guide for each folder this row is in, down the middle of that folder's icon.
-            ForEach(0..<depth, id: \.self) { level in
-                Rectangle().fill(.separator).frame(width: 1)
-                    .offset(x: 6 + CGFloat(level) * Self.indent + Self.icon / 2)
-            }
-        }
-        .background {
-            let shape = RoundedRectangle(cornerRadius: 6, style: .continuous)
-            if shown {
-                shape.fill(.tint.opacity(0.12)).overlay(shape.strokeBorder(.tint.opacity(0.7), lineWidth: 1))
-            } else if hovering {
-                shape.fill(.fill.quaternary)
-            }
-        }
-        .contentShape(.rect)
-        .onHover { hovering = $0 }
-        // One tap gesture, a second click told by the event's count: a file opened by one is only looked at. With ⌥
-        // it opens beside the file shown, as VS Code's does.
-        .onTapGesture {
-            if entry.isDir { return page.toggle(entry) }
-            page.open(entry, keep: (NSApp.currentEvent?.clickCount ?? 1) > 1, beside: NSEvent.modifierFlags.contains(.option))
-        }
-        .help(entry.path)
-    }
-}
-
-/// The editor's own buttons, along its bottom as Zed's status bar has them: the files and git's changes at the left,
-/// what the file shown is and how it shows at the right.
-private struct EditorBar: View {
-    let page: EditorPage
-
-    var body: some View {
-        let file = page.showsFile ? page.current.flatMap { page.open[$0] } : nil
-        HStack(spacing: 2) {
-            Button(page.showsTree ? "Hide Files" : "Show Files", systemImage: "sidebar.left") { page.showsTree.toggle() }
-                .labelStyle(.iconOnly).buttonStyle(PaneButton())
-            // The bar is where the editor is asked things: what to look for, and a new text's name.
-            if page.naming != nil {
-                EditorNameField(page: page)
-            } else if page.search != nil {
-                EditorSearchField(page: page)
-            } else {
-                BarButton(on: page.showsFind, help: page.showsFind ? "Back to the File" : "Find in Files (⇧⌘F)") {
-                    if page.showsFind { page.endFind() } else { page.beginFind() }
-                } label: {
-                    Image(systemName: "magnifyingglass")
-                }
-                Button("Open a File by Name", systemImage: "doc.text.magnifyingglass") { page.beginSearch() }
-                    .labelStyle(.iconOnly).buttonStyle(PaneButton()).help("Open a File by Name (⌘P)")
-                if let changes = page.changes {
-                    BarButton(on: false, help: "Switch Branch") { page.askBranch() } label: {
-                        Image(systemName: "arrow.triangle.branch")
-                        if let branch = page.branch { Text(branch).lineLimit(1).truncationMode(.middle) }
-                    }
-                    // While the changes show the way back stays, though the last of them is gone.
-                    if !changes.isEmpty || page.showsChanges {
-                        BarButton(on: page.showsChanges && !page.showsFind, help: page.showsChanges ? "Back to the File" : "Show Changes") {
-                            page.showChanges(!page.showsChanges)
-                        } label: {
-                            Image(systemName: "plusminus")
-                            LineCount(added: page.lines.added, removed: page.lines.removed, files: changes.count)
-                        }
-                    }
-                }
-            }
-            if let problem = page.problem, page.current != nil {
-                Text(problem).foregroundStyle(.secondary).lineLimit(1).truncationMode(.middle).padding(.leading, 6)
-            }
-            Spacer(minLength: 4)
-            if let file {
-                Text(file.language.id == .plainText ? "Plain Text" : file.language.name)
-                    .foregroundStyle(.secondary).padding(.horizontal, 6)
-                if file.isMarkdown {
-                    BarButton(on: file.previewed, help: file.previewed ? "Edit (⇧⌘V)" : "Preview (⇧⌘V)") { file.previewed.toggle() } label: {
-                        Image(systemName: "eye")
-                    }
-                }
-                BarButton(on: page.wrapsNow, help: page.wrapsNow ? "Don’t Wrap Lines (⌥Z)" : "Wrap Lines (⌥Z)") { page.wraps = !page.wrapsNow } label: {
-                    Image(systemName: "arrow.turn.down.left")
-                }
-            }
-        }
-        .font(Theme.chrome)
-        .padding(.horizontal, 6)
-        .frame(height: Self.height)
-        .overlay(alignment: .top) { Rectangle().fill(.separator).frame(height: 1).padding(.horizontal, 8) }
-    }
-
+/// The editor's bar's height (`EditorBarCanvas`), which the quick open's card stands over.
+enum EditorBar {
     static let height: CGFloat = 28
-}
-
-/// A button of the editor's bar: a symbol and maybe words, lit while what it turns on is on.
-private struct BarButton<Label: View>: View {
-    let on: Bool
-    let help: String
-    let action: () -> Void
-    @ViewBuilder let label: Label
-    @ViewState private var hovering = false
-
-    var body: some View {
-        Button(action: action) {
-            HStack(spacing: 4) { label }
-                .padding(.horizontal, 6)
-                .frame(height: Theme.paneButton)
-                .foregroundStyle(on ? AnyShapeStyle(.tint) : AnyShapeStyle(.primary))
-                .opacity(on || hovering ? 1 : 0.7)
-                .background {
-                    if on || hovering { Capsule().fill(on ? AnyShapeStyle(.tint.opacity(0.15)) : AnyShapeStyle(.fill.tertiary)) }
-                }
-                .contentShape(.capsule)
-        }
-        .buttonStyle(.plain)
-        .onHover { hovering = $0 }
-        .help(help)
-        .accessibilityLabel(help)
-        .accessibilityAddTraits(on ? .isSelected : [])
-    }
-}
-
-/// The open files as tabs over the editor.
-private struct EditorTabs: View {
-    let page: EditorPage
-    /// Where each tab is in the strip, for a drag along it.
-    @ViewState private var frames: [String: CGRect] = [:]
-
-    var body: some View {
-        // Two files of one name are told apart by their folders.
-        let names = Dictionary(grouping: page.tabs, by: fileName).filter { $0.value.count > 1 }.keys
-        ScrollView(.horizontal) {
-            HStack(spacing: 2) {
-                ForEach(page.tabs, id: \.self) { path in
-                    // Dragged along the strip, a tab takes the place of the one whose middle the pointer has passed.
-                    let drag = DragGesture(minimumDistance: 8, coordinateSpace: .named("editor-tabs")).onChanged { drag in
-                        guard let mine = frames[path] else { return }
-                        let over = frames.first { other in
-                            other.key != path && other.value.minX <= drag.location.x && drag.location.x <= other.value.maxX
-                                && (other.value.midX > mine.midX ? drag.location.x > other.value.midX : drag.location.x < other.value.midX)
-                        }
-                        if let over { page.move(path, to: over.key) }
-                    }
-                    let folder = fileName((path as NSString).deletingLastPathComponent)
-                    EditorTab(title: fileName(path), detail: names.contains(fileName(path)) ? folder : nil,
-                              passing: page.passing == path, dirty: page.open[path]?.dirty == true,
-                              shown: page.showsFile && page.current == path,
-                              inSight: page.showsFile && page.columns.contains(path),
-                              show: {
-                                  page.show(path)
-                                  if (NSApp.currentEvent?.clickCount ?? 1) > 1 { page.keep(path) }
-                              }, close: { page.close(path) })
-                        .help(path)
-                        .onGeometryChange(for: CGRect.self) { $0.frame(in: .named("editor-tabs")) } action: { frames[path] = $0 }
-                        .gesture(drag)
-                        .contextMenu {
-                            Button("Open to the Side") { page.show(path, beside: true) }.disabled(page.columns.contains(path))
-                            Button("Show Alone") { page.alone(path) }.disabled(page.columns == [path])
-                            Button("Close") { page.close(path) }
-                        }
-                }
-                // A new text, plain and with no file yet; with ⌥, a file of the folder (the search).
-                Button("New File", systemImage: "plus") { if NSEvent.modifierFlags.contains(.option) { page.beginSearch() } else { page.newFile() } }
-                    .labelStyle(.iconOnly).buttonStyle(PaneButton()).help("New File (⌥: Open a File)")
-            }
-            .padding(.horizontal, 4)
-            .coordinateSpace(.named("editor-tabs"))
-            .animation(Theme.motion, value: page.tabs)
-        }
-        .scrollIndicators(.never)
-        .frame(height: 26)
-    }
-}
-
-/// A tab of the editor: its name, in italics while the file is only looked at, and a dot for edits not saved where
-/// the pointer finds the button that closes it.
-private struct EditorTab: View {
-    let title: String
-    var detail: String?
-    var symbol: String?
-    var passing = false
-    var dirty = false
-    let shown: Bool
-    /// In sight beside the file shown, without the keys.
-    var inSight = false
-    let show: () -> Void
-    let close: (() -> Void)?
-    @ViewState private var hovering = false
-
-    var body: some View {
-        HStack(spacing: 4) {
-            if let symbol { Image(systemName: symbol).font(Theme.caption) }
-            Text(title).italic(passing).lineLimit(1)
-            if let detail { Text(detail).foregroundStyle(.secondary).lineLimit(1) }
-            if let close {
-                Button("Close", systemImage: hovering || !dirty ? "xmark" : "circle.fill", action: close)
-                    .labelStyle(.iconOnly).buttonStyle(.plain).font(.system(size: 7, weight: .bold))
-                    .foregroundStyle(.secondary).frame(width: 12, height: 12).contentShape(.rect)
-                    .opacity(hovering || dirty || shown ? 1 : 0)
-            }
-        }
-        .font(Theme.chromeRegular)
-        .foregroundStyle(shown ? .primary : .secondary)
-        .padding(.horizontal, 8)
-        .frame(height: 22)
-        .background {
-            if shown || inSight || hovering { RoundedRectangle(cornerRadius: 6, style: .continuous).fill(shown ? AnyShapeStyle(.fill.tertiary) : AnyShapeStyle(.fill.quaternary)) }
-        }
-        .contentShape(.rect)
-        .onHover { hovering = $0 }
-        .onTapGesture(perform: show)
-        .accessibilityAddTraits(shown ? [.isButton, .isSelected] : .isButton)
-    }
 }
 
 /// The code's colours, light and dark, on the glass: no background of its own.

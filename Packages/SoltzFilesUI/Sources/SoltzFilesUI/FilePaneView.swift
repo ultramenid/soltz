@@ -8,8 +8,8 @@ import UniformTypeIdentifiers
 /// the per-item actions and drag and drop. It owns no queue; it reports items to copy through `onTransfer`
 /// and `onReceive`.
 public struct FilePaneView: View {
-    private let provider: any FileProvider
-    @Binding private var path: String
+    let provider: any FileProvider
+    @Binding var path: String
     @Binding private var selection: [FileEntry]
     private let reloadID: Int
     private let source: AnyView?
@@ -19,51 +19,50 @@ public struct FilePaneView: View {
     private let onEdit: (([FileEntry], URL?) -> Void)?
     private let onEditor: (([FileEntry]) -> Void)?
     private let onReceive: (([FileEntry], any FileProvider, String) -> Void)?
+    private let cards: FilesCards
 
     @ViewState private var paneID = UUID()
     @ViewState private var entries: [FileEntry] = []
     @ViewState private var visibleEntries: [FileEntry] = []
-    @ViewState private var home: String?
-    @ViewState private var history = PathHistory()
+    @ViewState var home: String?
+    @ViewState var history = PathHistory()
     @ViewState private var hasLoaded = false
     @ViewState private var loading = false
-    @ViewState private var showSpinner = false
-    @ViewState private var localReload = 0
+    @ViewState var showSpinner = false
+    @ViewState var localReload = 0
     @ViewState private var loadError: String?
     @ViewState private var selectedIDs: Set<String> = []
     @ViewState private var pendingSelection: Set<String>?
     @ViewState private var sortOrder = [FileComparator(.name)]
     @ViewState private var extraColumns: Set<FileColumn> = []
-    @ViewState private var filter = ""
-    @ViewState private var filtering = false
-    @ViewState private var editingPath = false
-    @ViewState private var pathText = ""
+    @ViewState var filter = ""
+    @ViewState var filtering = false
+    @ViewState var editingPath = false
+    @ViewState var pathText = ""
     @ViewState private var renaming: String?
-    @ViewState private var renameText = ""
     @ViewState private var creatingFolder = false
     /// What the naming alert makes: a file, or a folder.
     @ViewState private var creatingFile = false
     @ViewState private var folderName = ""
     @ViewState private var pendingDelete: [FileEntry]?
     @ViewState private var moving: [FileEntry]?
-    @ViewState private var searching = false
+    @ViewState var searching = false
     /// A search result to select once its folder is listed.
     @ViewState private var revealing: String?
     @ViewState private var previewURL: URL?
     @ViewState private var previewTask: Task<Void, Never>?
     @ViewState private var moveText = ""
-    @ViewState private var favourites: [String] = []
+    @ViewState var favourites: [String] = []
     /// Work on the file system under way (a copy, an archive), shown as the path bar's spinner.
     @ViewState private var busy = 0
     @ViewState private var permissions: PermissionsRequest?
     @ViewState private var failure: Failure?
     @ViewState private var dropTargeted = false
-    @FocusState private var pathFocused: Bool
-    @FocusState private var filterFocused: Bool
-    @FocusState private var renameFocused: Bool
-    @AppStorage("SoltzFilesUI.showHidden") private var showHidden = false
+    @FocusState var pathFocused: Bool
+    @FocusState var filterFocused: Bool
+    @AppStorage("SoltzFilesUI.showHidden") var showHidden = false
 
-    @Environment(\.filesStyle) private var style
+    @Environment(\.filesStyle) var style
 
     /// - Parameters:
     ///   - path: the folder shown; empty opens the provider's home. The pane writes it as the user moves.
@@ -80,12 +79,13 @@ public struct FilePaneView: View {
     ///   - onEditor: "Edit With" › Soltz Editor: the files in the app's own editor pane; nil leaves it out.
     ///   - onReceive: entries dropped on the pane, from Finder (`LocalFileProvider`) or another pane, with
     ///     their provider and the folder to copy them into; nil turns dropping off.
+    ///   - cards: Search Subfolders… and Permissions…, the app's cards.
     public init(provider: any FileProvider, path: Binding<String>, selection: Binding<[FileEntry]> = .constant([]),
                 reloadID: Int = 0, source: AnyView? = nil, accessory: AnyView? = nil,
                 transferTitle: ((Int) -> String)? = nil,
                 onTransfer: (([FileEntry]) -> Void)? = nil, onEdit: (([FileEntry], URL?) -> Void)? = nil,
                 onEditor: (([FileEntry]) -> Void)? = nil,
-                onReceive: (([FileEntry], any FileProvider, String) -> Void)? = nil) {
+                onReceive: (([FileEntry], any FileProvider, String) -> Void)? = nil, cards: FilesCards) {
         self.provider = provider
         _path = path
         _selection = selection
@@ -97,12 +97,13 @@ public struct FilePaneView: View {
         self.onEdit = onEdit
         self.onEditor = onEditor
         self.onReceive = onReceive
+        self.cards = cards
     }
 
     public var body: some View {
         let visible = visibleEntries
         VStack(spacing: 0) {
-            header
+            FileHeaderSwitch(pane: self) { header } // the canvas header where the app gave its parts
             content(visible)
                 .onDrop(of: [.fileURL, PaneDrag.type], isTargeted: $dropTargeted) { items in
                     guard onReceive != nil, loadError == nil, !path.isEmpty else { return false }
@@ -110,7 +111,7 @@ public struct FilePaneView: View {
                     return true
                 }
         }
-        .glassEffect(.regular, in: style.cardShape)
+        .glassEffect(style.glass ? .regular : .identity, in: style.cardShape)
         .overlay {
             if dropTargeted { style.cardShape.strokeBorder(.tint, lineWidth: 2).allowsHitTesting(false).transition(.opacity) }
         }
@@ -138,7 +139,7 @@ public struct FilePaneView: View {
             }
         }
         .sheet(isPresented: $searching) {
-            FileSearchSheet(provider: provider, root: path, showHidden: showHidden, query: filter) { reveal($0) }
+            cards.search(FileSearchCard(provider: provider, root: path, showHidden: showHidden, query: filter) { reveal($0) })
         }
         .quickLookPreview($previewURL)
         // A host's file was copied here to be looked at: the copy goes when the preview does.
@@ -171,12 +172,13 @@ public struct FilePaneView: View {
             }
         }
         .sheet(item: $permissions) { request in
-            PermissionsSheet(entries: request.entries, ownership: !provider.isLocal) { set, clear, owner, group, recursive in
+            let apply = { (set: UInt32, clear: UInt32, owner: String?, group: String?, recursive: Bool) in
                 perform("Couldn’t Change Permissions") {
                     try await provider.changeMode(request.entries.map(\.path), set: set, clear: clear,
                                                   owner: owner, group: group, recursive: recursive)
                 }
             }
+            cards.permissions(FilePermissionsCard(entries: request.entries, ownership: !provider.isLocal, onApply: apply))
         }
         .alert(failure?.title ?? "", isPresented: $failure.isPresent(), presenting: failure) { _ in
             Button("OK") {}
@@ -366,19 +368,23 @@ public struct FilePaneView: View {
     /// Fixed widths; Name takes the rest.
     private static let widths: [FileColumn: CGFloat] = [.size: 70, .modified: 110, .permissions: 90, .owner: 80]
     /// Where the inset list draws a row's content (measured), which the header repeats to sit over its columns.
-    private static let rowInset: CGFloat = 16
-    /// One line of the listing or its header: Name, then Size and Modified, then Permissions and Owner once
-    /// shown from the header's context menu.
+    static let rowInset: CGFloat = 16
+    /// The listing's header: Name, then Size and Modified, then Permissions and Owner once shown from its context
+    /// menu. `FileCanvas` lays its rows out the same way.
     // shortcut: columns have fixed widths and a fixed order; make them resizable if users ask.
     private func columns(@ViewBuilder _ cell: @escaping (FileColumn) -> some View) -> some View {
         HStack(spacing: 12) {
             cell(.name).frame(maxWidth: .infinity, alignment: .leading)
-            let shown = [FileColumn.size, .modified, .permissions, .owner].filter { [.size, .modified].contains($0) || extraColumns.contains($0) }
-            ForEach(shown, id: \.self) { column in
+            ForEach(shownColumns, id: \.self) { column in
                 cell(column).frame(width: Self.widths[column], alignment: column == .size ? .trailing : .leading)
             }
         }
         .lineLimit(1)
+    }
+
+    /// The columns after Name: Size and Modified, then Permissions and Owner once shown.
+    private var shownColumns: [FileColumn] {
+        [FileColumn.size, .modified, .permissions, .owner].filter { [.size, .modified].contains($0) || extraColumns.contains($0) }
     }
 
     /// A column title: quiet, sorts by its column on click and flips the order on a second click.
@@ -400,88 +406,40 @@ public struct FilePaneView: View {
         .accessibilityLabel("Sort by \(title)")
     }
 
-    @ViewBuilder
-    private func cell(_ column: FileColumn, _ entry: FileEntry) -> some View {
-        switch column {
-        case .name: nameCell(entry)
-        case .size: Text(entry.isDir ? "Folder" : FileRules.size(entry.size)).monospacedDigit().foregroundStyle(.secondary)
-        case .modified:
-            Text(entry.modified.map { FileRules.modified($0) } ?? "--")
-                .foregroundStyle(.secondary)
-                .help(entry.modified?.formatted(date: .complete, time: .standard) ?? "")
-        case .permissions: Text(entry.permissions.map(FileRules.symbolic) ?? "--").monospaced().foregroundStyle(.secondary)
-        case .owner: Text(entry.owner ?? "--").foregroundStyle(.secondary)
-        }
-    }
-
-    /// A `List` rather than a `Table`: a table's header, row separators and row font cannot be made this quiet.
+    /// The list on the GPU canvas (`FileCanvas`, docs/gpu-interface.md): only the rows in view are painted, in one
+    /// draw. A SwiftUI `List` hosted a view in every row and drew them all again for each step of a scroll, and the
+    /// AppKit table after it spent twice the canvas's CPU.
     private func list(_ visible: [FileEntry]) -> some View {
-        List(selection: $selectedIDs) {
-            ForEach(visible) { entry in
-                columns { cell($0, entry) }
-                    .font(style.row)
-                    .listRowSeparator(.hidden)
-                    .itemProvider { dragItem(entry) }
-            }
-        }
-        .listStyle(.inset)
-        .scrollContentBackground(.hidden)
-        .alternatingRowBackgrounds(.disabled)
-        .contextMenu(forSelectionType: String.self) { ids in
-            menu(ids.isEmpty ? [] : visible.filter { ids.contains($0.id) })
-        } primaryAction: { ids in
-            open(visible.filter { ids.contains($0.id) })
-        }
-        .onKeyPress(.return) {
-            guard renaming == nil else { return .ignored }
-            open(selectedEntries)
-            return .handled
-        }
-        .onKeyPress(keys: [.upArrow, .delete, .space, "g", "G", ".", ">", "f", "[", "]"], phases: .down) { press in
-            // Only the four modifiers a user holds count; Caps Lock, keypad and function flags do not.
-            switch (press.key, press.modifiers.intersection([.command, .shift, .option, .control])) {
-            case (.upArrow, .command): goUp()
-            case (.space, []):
-                // Not while a name is being typed in a row.
-                guard renaming == nil, let file = selectedEntries.first(where: { !$0.isDir }) else { return .ignored }
-                preview(file)
-            case (.delete, .command): if !selectedEntries.isEmpty { pendingDelete = selectedEntries }
-            case ("g", [.command, .shift]), ("G", [.command, .shift]): startEditingPath()
-            case (".", [.command, .shift]), (">", [.command, .shift]): showHidden.toggle()
-            case ("f", .command): filtering = true; filterFocused = true
-            case ("[", .command): goBack()
-            case ("]", .command): goForward()
-            default: return .ignored
-            }
-            return .handled
-        }
+        FileCanvas(entries: visible, folder: path, columns: shownColumns, widths: Self.widths, selection: $selectedIDs,
+                   renaming: renaming, style: style,
+                   menu: { NSHostingMenu(rootView: menu($0)) },
+                   onOpen: { open($0) },
+                   onRename: { entry, name in if let name { commitRename(entry, to: name) } else { renaming = nil } },
+                   onKey: handleKey,
+                   drag: dragItem)
     }
 
-    private func nameCell(_ entry: FileEntry) -> some View {
-        HStack(spacing: 6) {
-            // The folder, link or file type's own icon, as Finder lists them; the Size column says "Folder" in words.
-            Image(nsImage: entry.icon).resizable().frame(width: 14, height: 14).accessibilityHidden(true)
-            if renaming == entry.id {
-                TextField("Name", text: $renameText)
-                    .textFieldStyle(.plain)
-                    .focused($renameFocused)
-                    .onSubmit { commitRename(entry) }
-                    .onExitCommand { renaming = nil }
-                    // Clicking away commits, as in Finder; focus that never arrived does not.
-                    .onChange(of: renameFocused) { was, now in if was && !now { commitRename(entry) } }
-                    .task {
-                        // After the context menu that started the rename hands focus back to the list.
-                        try? await Task.sleep(for: .milliseconds(50))
-                        renameFocused = true
-                    }
-            } else {
-                Text(entry.name)
-                    .fontWeight(.medium)
-                    .lineLimit(1)
-                    .truncationMode(.middle)
-                    .help(entry.isSymlink ? "\(entry.name) (symbolic link)" : entry.name)
-            }
+    /// The list's keys. Only the four modifiers a user holds count; Caps Lock, keypad and function flags do not.
+    private func handleKey(_ event: NSEvent) -> Bool {
+        let modifiers = event.modifierFlags.intersection([.command, .shift, .option, .control])
+        switch (event.charactersIgnoringModifiers ?? "", modifiers) {
+        case ("\r", _), ("\u{3}", _): // Return, and the keypad's Enter
+            guard renaming == nil else { return false }
+            open(selectedEntries)
+        case ("\u{F700}", .command): goUp() // ⌘↑
+        case (" ", []):
+            // Not while a name is being typed in a row.
+            guard renaming == nil, let file = selectedEntries.first(where: { !$0.isDir }) else { return false }
+            preview(file)
+        case ("\u{7F}", .command): if !selectedEntries.isEmpty { pendingDelete = selectedEntries }
+        case ("g", [.command, .shift]), ("G", [.command, .shift]): startEditingPath()
+        case (".", [.command, .shift]), (">", [.command, .shift]): showHidden.toggle()
+        case ("f", .command): filtering = true; filterFocused = true
+        case ("[", .command): goBack()
+        case ("]", .command): goForward()
+        default: return false
         }
+        return true
     }
 
     @ViewBuilder
@@ -617,7 +575,7 @@ public struct FilePaneView: View {
     }
 
     /// - Parameter remember: the folder left goes on Back's list; false for Back and Forward themselves.
-    private func navigate(to newPath: String, remember: Bool = true) {
+    func navigate(to newPath: String, remember: Bool = true) {
         guard newPath != path || newPath.isEmpty else { return }
         // Home again while at home (an empty path lists it afresh) is not a move.
         if remember, !path.isEmpty, (newPath.isEmpty ? home : newPath) != path { history.moved(from: path) }
@@ -628,7 +586,7 @@ public struct FilePaneView: View {
         renaming = nil
     }
 
-    private func toggleFilter() {
+    func toggleFilter() {
         if filtering || !filter.isEmpty {
             filter = ""
             filtering = false
@@ -637,25 +595,25 @@ public struct FilePaneView: View {
         }
     }
 
-    private func goUp() {
+    func goUp() {
         if let parent = Paths.parent(path) { navigate(to: parent) }
     }
 
-    private func goBack() {
+    func goBack() {
         if let folder = history.goBack(from: path) { navigate(to: folder, remember: false) }
     }
 
-    private func goForward() {
+    func goForward() {
         if let folder = history.goForward(from: path) { navigate(to: folder, remember: false) }
     }
 
-    private func startEditingPath() {
+    func startEditingPath() {
         pathText = path
         editingPath = true
     }
 
     /// The path bar's text: `~` and relative paths resolve, symlinks resolve, and a file opens its folder.
-    private func go(to text: String) {
+    func go(to text: String) {
         editingPath = false
         perform("Couldn’t Open “\(text)”", reload: false) {
             let target = try await provider.realpath(Paths.resolve(text, cwd: path, home: try await provider.home()))
@@ -727,14 +685,13 @@ public struct FilePaneView: View {
     }
 
     private func startRename(_ entry: FileEntry) {
-        renameText = entry.name
         renaming = entry.id
     }
 
-    private func commitRename(_ entry: FileEntry) {
+    private func commitRename(_ entry: FileEntry, to typed: String) {
         guard renaming == entry.id else { return }
         renaming = nil
-        let name = renameText.trimmingCharacters(in: .whitespacesAndNewlines)
+        let name = typed.trimmingCharacters(in: .whitespacesAndNewlines)
         guard name != entry.name else { return }
         perform("Couldn’t Rename “\(entry.name)”") {
             guard Paths.isPlainName(name) else { throw FileError("“\(name)” can’t be used as a name.") }
@@ -744,7 +701,7 @@ public struct FilePaneView: View {
         }
     }
 
-    private func startNew(file: Bool) {
+    func startNew(file: Bool) {
         folderName = file ? "untitled.txt" : "untitled folder"
         creatingFile = file
         creatingFolder = true
@@ -843,7 +800,7 @@ public struct FilePaneView: View {
         return provider.isLocal ? "Move \(what) to the Trash?" : "Delete \(what)?"
     }
 
-    private func copy(_ text: String) {
+    func copy(_ text: String) {
         NSPasteboard.general.clearContents()
         NSPasteboard.general.setString(text, forType: .string)
     }
@@ -866,15 +823,13 @@ public struct FilePaneView: View {
 
     /// A local entry drags as its file URL, so Finder and other apps take it; a remote one as a token only
     /// this app can read, which the receiving pane turns back into the entry and its provider.
-    private func dragItem(_ entry: FileEntry) -> NSItemProvider? {
+    private func dragItem(_ entry: FileEntry) -> any NSPasteboardWriting {
         PaneDrag.starting.append(entry)
-        if provider.isLocal { return NSItemProvider(contentsOf: URL(filePath: entry.path)) }
+        if provider.isLocal { return URL(filePath: entry.path) as NSURL }
         let token = PaneDrag.register(PaneDrag.Item(pane: paneID, entry: entry, provider: provider))
-        let item = NSItemProvider()
-        item.registerDataRepresentation(forTypeIdentifier: PaneDrag.type.identifier, visibility: .ownProcess) { done in
-            done(Data(token.utf8), nil)
-            return nil
-        }
+        // A random token, of use only to this process: what it stands for never leaves it.
+        let item = NSPasteboardItem()
+        item.setData(Data(token.utf8), forType: NSPasteboard.PasteboardType(PaneDrag.type.identifier))
         return item
     }
 
@@ -954,25 +909,26 @@ extension View {
 }
 
 @MainActor
-private enum FileIconCache {
+enum FileIconCache {
     private static var icons: [String: NSImage] = [:]
 
+    /// What an entry's icon is the icon of: a folder, a link, or a file with its ending.
+    static func key(for entry: FileEntry) -> String {
+        entry.isDir ? "dir" : entry.isSymlink ? "link" : "ext:" + (entry.name as NSString).pathExtension.lowercased()
+    }
+
     static func icon(for entry: FileEntry) -> NSImage {
-        let key: String
+        let key = key(for: entry)
+        if let cached = icons[key] { return cached }
         let type: UTType
         if entry.isDir {
-            key = "dir"
             type = .folder
         } else if entry.isSymlink {
-            key = "link"
             type = .symbolicLink
         } else {
             let ext = (entry.name as NSString).pathExtension.lowercased()
-            key = "ext:" + ext
-            if let cached = icons[key] { return cached }
             type = ext.isEmpty ? .data : (UTType(filenameExtension: ext) ?? .data)
         }
-        if let cached = icons[key] { return cached }
         let image = NSWorkspace.shared.icon(for: type)
         if icons.count < 256 { icons[key] = image }
         return image
@@ -981,5 +937,5 @@ private enum FileIconCache {
 
 extension FileEntry {
     /// The system icon for the entry's type, cached by folder/symlink/extension.
-    @MainActor var icon: NSImage { FileIconCache.icon(for: self) }
+    @MainActor public var icon: NSImage { FileIconCache.icon(for: self) }
 }

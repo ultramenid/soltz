@@ -2,6 +2,7 @@
 import AppKit
 import QuartzCore
 import SoltzVT
+import Synchronization
 
 /// A terminal on screen: the state (`VTTerminal`), its renderer and a Metal layer. It never runs a process: bytes
 /// come in through `feed`, keys and the terminal's own answers go out through `onInput`.
@@ -68,6 +69,22 @@ public final class TerminalSurface: NSView {
     private var drawn: TimeInterval = 0
     /// When the frame owed is to be drawn, if it waits for its time.
     private var due: TimeInterval?
+    /// The frames handed to the window server and not said to be on screen yet, and when each was. A frame drawn
+    /// whatever was in flight waited in `nextDrawable`, on the main thread, for a band's buffer to come back: the
+    /// window server puts a window of the app's glass on screen some 60 times a second, and a scroll at the display's
+    /// rate spent 15.5 ms of each 16.7 waiting there (the demo's `--scroll --glass 3`), with the events and all else
+    /// of the main thread behind it. Two at most: with one, a frame was drawn only once the last was on the display,
+    /// which is two of the window server's frames after it was handed over, and a scroll came at 30 frames a second.
+    /// The frame owed meanwhile is drawn as one lands, of what is latest by then (`landed`), or after `giveUp`. Shown,
+    /// the frames came a 60th of a second apart as evenly as when each waited (the demo's `--scroll --glass 3`, with
+    /// nothing else moving on screen): drawn instead at a display link's refresh, or a timer's 60th, they came less so.
+    private var flying: [(frame: Flight, since: TimeInterval)] = []
+    private static let mostInFlight = 2, giveUp: TimeInterval = 0.1
+    /// How many bands of a frame in flight are yet to be shown, counted down on the thread Core Animation says so on.
+    final class Flight: Sendable {
+        let left: Atomic<Int>
+        init(_ bands: Int) { left = Atomic(bands) }
+    }
     /// The wheel's frame is asked for and waits for the events behind it (`oweOnce`).
     private var gathering = false
     /// Until when frames come at the display's own rate, not `frame`'s: the user is scrolling (`brisk`).
@@ -105,8 +122,11 @@ public final class TerminalSurface: NSView {
     /// Whether its pane is on screen. One that is not draws nothing, whatever its program prints, until it is again.
     public var isShown = true { didSet { if isShown, !oldValue { owe() } } }
     /// How many frames it has drawn, how many it was owed and did not, their picture being the one on screen
-    /// already, and how many bands the frames drawn presented: what a measurement of it counts.
-    public private(set) var framesDrawn = 0, framesSkipped = 0, bandsPresented = 0
+    /// already, how many bands the frames drawn presented, and how many frames the window server put on the display
+    /// (the last band of each): what a measurement of it counts.
+    public private(set) var framesDrawn = 0, framesSkipped = 0, bandsPresented = 0, framesShown = 0
+    /// When each frame was put on the display, for a measurement of how evenly they came.
+    public var onShown: ((CFTimeInterval) -> Void)?
 
     /// The keys came (true) or went.
     public var onFocusChange: ((Bool) -> Void)?
@@ -171,8 +191,10 @@ public final class TerminalSurface: NSView {
         // Unseen, the frame stays owed: `isShown`, the window coming back and the view's return to it all ask again.
         guard isShown, window?.occlusionState.contains(.visible) == true else { return }
         let now = ProcessInfo.processInfo.systemUptime
-        let at = drawn + Self.least(now: now, brisk: briskUntil, attended: hasKeys ? attended : nil,
-                                    display: window?.screen?.maximumFramesPerSecond ?? 60)
+        flying.removeAll { now - $0.since >= Self.giveUp }
+        let at = Self.due(after: drawn + Self.least(now: now, brisk: briskUntil, attended: hasKeys ? attended : nil,
+                                                    display: window?.screen?.maximumFramesPerSecond ?? 60),
+                          inFlight: flying.map(\.since))
         if at <= now { return pay() }
         // One waiting already, for no later: a key typed in a pane drawn at `idle` has its echo drawn at `frame`.
         if let due, due <= at { return }
@@ -184,10 +206,11 @@ public final class TerminalSurface: NSView {
         }
     }
 
-    /// A frame is owed for the wheel: drawn once the events that came with this one are taken too. A frame waits for
-    /// its drawable on the main thread (some 11 ms at 120 Hz, a band having two buffers) and the wheel's events come
-    /// every 8 ms: drawn one by one, each waited behind the last, and a second of scrolling ended a third of a second
-    /// behind the fingers. The events of one pass of the run loop are one frame, of where the fingers are by then.
+    /// A frame is owed for the wheel: drawn once the events that came with this one are taken too. A frame waited for
+    /// its drawable on the main thread (some 11 ms at 120 Hz, a band having two buffers; no longer, `flying`) and the
+    /// wheel's events come every 8 ms: drawn one by one, each waited behind the last, and a second of scrolling ended a
+    /// third of a second behind the fingers. The events of one pass of the run loop are one frame, of where the fingers
+    /// are by then.
     func oweOnce() {
         owed = true
         guard !gathering else { return }
@@ -207,6 +230,12 @@ public final class TerminalSurface: NSView {
         if now < brisk { return 1 / Double(max(60, display)) }
         if let attended, now - attended < attention { return 1 / Double(max(60, display)) }
         return idle
+    }
+
+    /// When the frame owed may be drawn: at `paced`, unless `mostInFlight` frames are in flight (handed over when
+    /// `inFlight` says), when it waits for one to land (`landed` asks again then) or for the oldest to be given up on.
+    static func due(after paced: TimeInterval, inFlight: [TimeInterval]) -> TimeInterval {
+        inFlight.count < mostInFlight ? paced : max(paced, inFlight[0] + giveUp)
     }
 
     /// The user scrolls: for a quarter of a second the frames, the scrollback's or what a program draws in answer to
@@ -343,6 +372,17 @@ public final class TerminalSurface: NSView {
         draw()
     }
 
+    /// Every band of `frame` is on screen, or was dropped: the frame owed meanwhile is drawn now if its time has come.
+    private func landed(_ frame: Flight, shown: CFTimeInterval) {
+        if shown > 0 { // 0: dropped
+            framesShown += 1
+            onShown?(shown)
+        }
+        guard let index = flying.firstIndex(where: { $0.frame === frame }) else { return }
+        flying.remove(at: index)
+        if owed { owe() }
+    }
+
     override public func viewDidMoveToWindow() {
         super.viewDidMoveToWindow()
         watching.forEach(NotificationCenter.default.removeObserver)
@@ -469,6 +509,15 @@ public final class TerminalSurface: NSView {
         for index in presented {
             guard let drawable = bands[index].nextDrawable() else { return (owed, whole) = (true, true) } // with the next output
             drawables.append(drawable)
+        }
+        let flight = Flight(drawables.count)
+        flying.append((flight, now))
+        for drawable in drawables {
+            drawable.addPresentedHandler { [weak self] drawable in // shown or dropped; the main thread is woken once a frame
+                guard flight.left.subtract(1, ordering: .relaxed).newValue == 0 else { return }
+                let shown = drawable.presentedTime
+                DispatchQueue.main.async { MainActor.assumeIsolated { self?.landed(flight, shown: shown) } }
+            }
         }
         let top = Self.band * Int(renderer.cell.height)
         renderer.draw(zip(presented, drawables).map { ($1.texture, $0 * top) }, presenting: drawables)

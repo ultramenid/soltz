@@ -222,7 +222,7 @@ extension Workspace {
         let session = TerminalSession(title: host.name.flatMap { $0.isEmpty ? nil : $0 } ?? "\(login.username)@\(host.host)", font: font)
         session.hostID = host.id
         session.showsFiles = files
-        add(session, placement)
+        add(session, placement, in: files ? nil : folder)
         open(session, args)
         return session
     }
@@ -343,10 +343,11 @@ extension Workspace {
         session.showsFiles = files ?? source.showsFiles
         session.filesPath = folder
         if editor {
+            session.args = args // before the editor is made: with none it is one on this Mac's files (`showEditor`)
             showEditor(in: session)
             session.editor?.reopening = (opening, opening.first) // read by `start`, once connected
         }
-        add(session, placement)
+        add(session, placement, in: session.showsFiles && session.editor == nil ? nil : folder) // a files pane is in no project
         open(session, args)
     }
 
